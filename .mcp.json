@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "x-search": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        ".",
+        "x-search",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "X_BEARER_TOKEN": "${X_BEARER_TOKEN}"
+      }
+    }
+  }
+}

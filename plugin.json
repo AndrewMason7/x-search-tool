@@ -8,5 +8,11 @@
     "Search historical X posts from 2015 about early deep learning",
     "Analyze tweet volume trend for Python over the past 7 days",
     "Find recent high-engagement posts mentioning @OpenAI"
-  ]
+  ],
+  "author": {
+    "name": "Andrew",
+    "url": "https://github.com/AndrewMason7"
+  },
+  "repository": "https://github.com/AndrewMason7/x-search-tool",
+  "license": "MIT"
 }

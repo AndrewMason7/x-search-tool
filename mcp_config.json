@@ -6,9 +6,21 @@
         "run",
         "--directory",
         ".",
-        "x-search"
+        "x-search",
+        "--transport",
+        "stdio"
       ],
-      "env": {}
+      "env": {
+        "X_BEARER_TOKEN": "${X_BEARER_TOKEN}"
+      },
+      "variables": [
+        {
+          "name": "X_BEARER_TOKEN",
+          "title": "X API Bearer Token",
+          "description": "Bearer Token for X API v2.",
+          "link": "https://developer.x.com/en/portal/dashboard"
+        }
+      ]
     }
   }
 }
