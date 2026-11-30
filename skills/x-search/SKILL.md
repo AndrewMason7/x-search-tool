@@ -90,11 +90,11 @@ Crafting effective X search queries is critical for retrieving relevant signal a
 
 When a search query has multiple pages of results, the tool includes a `Next Page Token` in the output footer:
 ```markdown
-> **Next Page Token:** `b26v89c19zqg8o3juziyb9ub9pvacff385ixrmapgi9a5`
+> **Next Page Token:** `example_next_token`
 ```
 
 To fetch the next batch:
-- Call `search_recent_posts` or `search_full_archive_posts` with `next_token="b26v89c19zqg8o3juziyb9ub9pvacff385ixrmapgi9a5"`.
+- Call `search_recent_posts` or `search_full_archive_posts` with `next_token="example_next_token"` (using the token returned by the previous page).
 - Retain the exact same query parameters.
 
 ---

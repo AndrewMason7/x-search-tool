@@ -1,0 +1,62 @@
+name: x-search
+version: 0.2.0
+manifest_version: 2
+api_version: 1
+description: "Search recent and historical posts on X (Twitter) back to 2006, analyze tweet volume trends, inspect engagement metrics, and lookup posts via X API v2."
+author: "Andrew"
+license: MIT
+homepage: https://github.com/AndrewMason7/x-search-tool
+tags:
+  - x
+  - twitter
+  - search
+  - social
+  - research
+
+provides_tools:
+  - search_recent_posts
+  - search_full_archive_posts
+  - get_post_counts
+  - get_post
+  - check_rate_limits
+
+requires_env:
+  - name: X_BEARER_TOKEN
+    description: "X (Twitter) API v2 App-Only Bearer Token"
+    url: "https://developer.x.com/en/portal/dashboard"
+    secret: true
+
+config_schema:
+  default_max_results:
+    type: int
+    default: 10
+    label: "Default max results"
+    description: "Default number of posts returned per search page (10-100)."
+  default_sort_order:
+    type: str
+    choices:
+      - recency
+      - relevancy
+    default: recency
+    label: "Default sort order"
+    description: "Default sort order for search queries."
+  x_bearer_token:
+    type: secret
+    env: X_BEARER_TOKEN
+    label: "X Bearer Token"
+    description: "X (Twitter) API v2 App-Only Bearer Token."
+  log_level:
+    type: str
+    choices:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+    default: INFO
+    label: "Log level"
+    description: "Verbosity of x-search plugin logs (DEBUG captures full request diagnostics)."
+  log_requests:
+    type: bool
+    default: true
+    label: "Log API requests"
+    description: "Record search queries, latency, and rate-limit updates in the in-app Activity Log."

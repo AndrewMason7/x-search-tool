@@ -76,6 +76,49 @@ Once installed, the `x-search` skill and MCP server are automatically active for
 
 ---
 
+## Native Hermes Agent Plugin
+
+`x-search-tool` also ships as a native [Hermes Agent](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins) plugin (`plugin.yaml` + `__init__.py`) exposing all 5 tools directly to Hermes without running a separate MCP subprocess, along with the bundled `x-search:x-search` skill.
+
+### Install & Enable
+
+```bash
+# Install from GitHub or a local checkout
+hermes plugins install AndrewMason7/x-search-tool
+
+# Enable the plugin
+hermes plugins enable x-search
+
+# Configure X_BEARER_TOKEN and optional defaults (default_max_results, default_sort_order)
+hermes plugins config x-search
+```
+
+### Validate Locally (Plugin Doctor & Catalog Gate)
+
+```bash
+# Run Hermes runtime discovery, manifest, and registration checks
+hermes plugins doctor . --ci
+
+# Run Hermes catalog admission checks
+hermes plugins validate . --json
+```
+
+### Hermes Desktop App (Unified Package)
+
+This repo also includes a native [Hermes Desktop Plugin SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk) surface (`desktop/plugin.js` + `dashboard/plugin_api.py`), so installing `x-search-tool` into `~/.hermes/plugins/` automatically adds:
+- **Full Workspace Page** (`/x-search`) & **Sidebar Nav** item for Recent, Full-Archive, Post Lookup, and Post Volume Counts
+- **Right-Side Quick Pane** & **Status Bar Chip** (`X` with live credential status dot)
+- **⌘K Command Palette** entry (`Open X Search`)
+- **Scoped Backend API** mounted at `/api/plugins/x-search/` (`status`, `search`, `counts`, `post`, `rate-limits`)
+
+For local Desktop UI development with live hot-reload:
+```bash
+ln -s /path/to/x-search-tool ~/.hermes/plugins/x-search
+```
+Then enable **X Search** in **Capabilities → Plugins** and configure `X_BEARER_TOKEN` in **Settings → Plugins → X Search**.
+
+---
+
 ## Usage with Other MCP Hosts (Claude Code, Cursor, Windsurf)
 
 ### Claude Code CLI
