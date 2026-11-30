@@ -275,10 +275,22 @@ def test_desktop_plugin_js_sdk_compliance() -> None:
     assert "border-[var(" not in source
     assert "text-[var(" not in source
     assert "host.composer.insertText" in source
+    assert "ctx.registerMany" in source
+    assert "ctx.contribute" not in source
+    assert "ctx.rest(" in source
+    assert "pluginFetch" not in source
+    assert "PANES_AREA" in source
+    assert "ROUTES_AREA" not in source
+    assert "SIDEBAR_NAV_AREA" not in source
+    assert "host.revealPane" in source
+    assert "host.openWorkspace" in source
+    assert "ctx.onDispose" in source
+    assert "atom" in source
+    assert "useValue" in source
     assert "KEYBINDS_AREA" in source
     assert "LogView" in source
     assert "Switch" in source
-    assert "TabsList" in source
+    assert "SegmentedControl" in source
     assert "/credentials" in source
     assert "/test-connection" in source
     assert "/logs" in source

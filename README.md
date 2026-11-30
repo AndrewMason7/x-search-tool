@@ -106,10 +106,10 @@ hermes plugins validate . --json
 ### Hermes Desktop App (Unified Package)
 
 This repo also includes a native [Hermes Desktop Plugin SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk) surface (`desktop/plugin.js` + `dashboard/plugin_api.py`), so installing `x-search-tool` into `~/.hermes/plugins/` automatically adds:
-- **Full Workspace Page** (`/x-search`) & **Sidebar Nav** item for Recent, Full-Archive, Post Lookup, and Post Volume Counts
-- **Right-Side Quick Pane** & **Status Bar Chip** (`X` with live credential status dot)
-- **⌘K Command Palette** entry (`Open X Search`)
-- **Scoped Backend API** mounted at `/api/plugins/x-search/` (`status`, `search`, `counts`, `post`, `rate-limits`)
+- **Right Sidebar Pane** (`360px`, toggleable via `⌘⇧X` / `Ctrl+Shift+X` or the status bar chip) without taking over your main chat workspace
+- **3 Compact Tabs** (`Search` with Recent/Archive + URL/ID Post Lookup & quick filters, `Trends` volume chart, `Settings` with inline `X_BEARER_TOKEN` setup, Search Defaults, and live `LogView` diagnostics)
+- **⌘K Command Palette** entries (`Open X Search`, `X Search: Credentials & Logs`) & **Status Bar Chip**
+- **Scoped Backend API** mounted at `/api/plugins/x-search/` (`status`, `search`, `counts`, `post`, `rate-limits`, `credentials`, `test-connection`, `logs`, `logging`)
 
 For local Desktop UI development with live hot-reload:
 ```bash

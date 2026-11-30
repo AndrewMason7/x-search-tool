@@ -7,15 +7,12 @@ import {
   ErrorState,
   Input,
   KEYBINDS_AREA,
-  KbdGroup,
   LogView,
   PALETTE_AREA,
   PANES_AREA,
   Popover,
   PopoverContent,
   PopoverTrigger,
-  ROUTES_AREA,
-  SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS,
   ScrollArea,
   SearchField,
@@ -24,28 +21,100 @@ import {
   Skeleton,
   StatusDot,
   Switch,
-  Tabs,
-  TabsList,
-  TabsTrigger,
   Tip,
-  WorkspacePageHeaderControl,
+  atom,
   compactNumber,
   fmtDateTime,
   haptic,
   host,
   pluginSettingsHref,
   relativeTime,
+  useValue,
 } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'x-search'
-const ROUTE_PATH = '/x-search'
+const PANE_ID = `${PLUGIN_ID}:pane`
+const WORKSPACE_PANE_ID = `plugin-workspace:${PLUGIN_ID}`
 const AGENT_SETTINGS_PATH = '/settings?tab=plugins&agent=x-search'
 const DEV_PORTAL_URL = 'https://developer.x.com/en/portal/dashboard'
 const STORAGE_RECENT_KEY = 'recentQueries'
+const STORAGE_PANE_OPEN_KEY = 'paneOpen'
 const MAX_RECENT_QUERIES = 8
 const MAX_ACCUMULATED_POSTS = 1000
+
+const $activeTab = atom('search')
+const $paneOpen = atom(false)
+
+let activePaneCloser = null
+let disposingPlugin = false
+
+const SIDEBAR_TAB_OPTIONS = [
+  { id: 'search', label: 'Search' },
+  { id: 'counts', label: 'Trends' },
+  { id: 'settings', label: 'Settings' },
+]
+
+function closeSidebarPane(ctx, { persist = true } = {}) {
+  const closer = activePaneCloser
+  activePaneCloser = null
+  $paneOpen.set(false)
+  if (persist && ctx && ctx.storage) {
+    ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+  }
+  if (typeof closer === 'function') {
+    closer()
+  }
+}
+
+function openSidebarPane(ctx, tab = 'search') {
+  $activeTab.set(tab)
+  if (typeof host.openWorkspace === 'function') {
+    if (activePaneCloser) {
+      $paneOpen.set(true)
+      if (typeof host.revealPane === 'function') {
+        host.revealPane(WORKSPACE_PANE_ID)
+      }
+      return
+    }
+    const close = host.openWorkspace(PLUGIN_ID, {
+      title: 'X Search',
+      dock: { pane: 'workspace', pos: 'right' },
+      minWidth: '22rem',
+      render: () => jsx(XSearchWorkspace, { ctx, compact: true }),
+      onClose: () => {
+        activePaneCloser = null
+        $paneOpen.set(false)
+        if (!disposingPlugin && ctx && ctx.storage) {
+          ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+        }
+      },
+    })
+    activePaneCloser = close
+    $paneOpen.set(true)
+    if (ctx && ctx.storage) {
+      ctx.storage.set(STORAGE_PANE_OPEN_KEY, true)
+    }
+    return
+  }
+  if (typeof host.undismissPane === 'function') {
+    host.undismissPane(PANE_ID)
+  }
+  if (typeof host.revealPane === 'function') {
+    host.revealPane(PANE_ID)
+  } else if (ctx && typeof ctx.runAction === 'function') {
+    void ctx.runAction('view.toggleRightSidebar')
+  }
+}
+
+function toggleSidebarPane(ctx, tab = 'search') {
+  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
+    closeSidebarPane(ctx, { persist: true })
+    return
+  }
+  openSidebarPane(ctx, tab)
+}
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
   'x.com',
@@ -1113,8 +1182,11 @@ function SettingsAndLogsTab({
   })
 }
 
-function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
-  const [activeTab, setActiveTab] = useState(initialTab)
+function XSearchWorkspace({ ctx, compact = true }) {
+  const activeTab = useValue($activeTab)
+  const setActiveTab = useCallback((nextTab) => {
+    $activeTab.set(nextTab)
+  }, [])
   const [status, setStatus] = useState(null)
   const [statusError, setStatusError] = useState(null)
   const [refreshingLimits, setRefreshingLimits] = useState(false)
@@ -1553,17 +1625,6 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
                                 ),
                               ),
                             }),
-                            !compact
-                              ? jsxs('div', {
-                                  className:
-                                    'flex items-center gap-1.5 text-xs text-(--ui-text-tertiary)',
-                                  children: [
-                                    jsx('span', { children: 'Press' }),
-                                    jsx(KbdGroup, { keys: ['Enter'], size: 'sm' }),
-                                    jsx('span', { children: 'to search' }),
-                                  ],
-                                })
-                              : null,
                           ],
                         })
                       : null,
@@ -1625,79 +1686,38 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
   const showOnboardingOnly = Boolean(status && !status.configured && activeTab !== 'settings')
 
   return jsxs('div', {
-    className: compact
-      ? 'flex h-full min-h-0 w-full min-w-0 flex-col gap-2.5 overflow-hidden p-3'
-      : 'mx-auto flex h-full min-h-0 w-full min-w-0 flex-col gap-3 overflow-hidden p-4',
-    style: compact ? undefined : { maxWidth: '56rem' },
+    className: 'flex h-full min-h-0 w-full min-w-0 flex-col gap-2.5 overflow-hidden p-3',
     children: [
-      !compact
-        ? jsx(WorkspacePageHeaderControl, {
-            id: 'x-search:header',
-            children: rateLimitButton,
-          })
-        : null,
       jsxs('header', {
-        className: 'flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-2',
+        className: 'flex min-w-0 shrink-0 flex-col gap-2',
         children: [
           jsxs('div', {
-            className: 'flex min-w-0 items-center gap-2',
+            className: 'flex min-w-0 items-center justify-between gap-2',
             children: [
-              jsx(StatusDot, {
-                tone: status && status.configured ? 'good' : 'warn',
-              }),
-              jsx('span', {
-                className: 'truncate text-base font-semibold',
-                children: 'X Search',
-              }),
-            ],
-          }),
-          !compact
-            ? jsx('div', {
-                className: 'max-w-full overflow-x-auto',
-                children: jsx(Tabs, {
-                  value: activeTab,
-                  onValueChange: handleTabChange,
-                  children: jsxs(TabsList, {
-                    children: [
-                      jsx(TabsTrigger, { value: 'search', children: 'Search' }),
-                      jsx(TabsTrigger, { value: 'post', children: 'Post Lookup' }),
-                      jsx(TabsTrigger, { value: 'counts', children: 'Volume Trends' }),
-                      jsx(TabsTrigger, { value: 'settings', children: 'Settings & Logs' }),
-                    ],
-                  }),
-                }),
-              })
-            : jsxs('div', {
-                className: 'flex shrink-0 items-center gap-1',
+              jsxs('div', {
+                className: 'flex min-w-0 items-center gap-2',
                 children: [
-                  rateLimitButton,
-                  jsx(Tip, {
-                    label: 'Settings & Logs',
-                    children: jsx(Button, {
-                      size: 'icon-xs',
-                      variant: 'ghost',
-                      onClick: () => {
-                        haptic('tap')
-                        setActiveTab('settings')
-                        host.navigate(ROUTE_PATH)
-                      },
-                      children: jsx(Codicon, { name: 'settings-gear', size: 13 }),
-                    }),
+                  jsx(StatusDot, {
+                    tone: status && status.configured ? 'good' : 'warn',
                   }),
-                  jsx(Tip, {
-                    label: 'Open full workspace page',
-                    children: jsx(Button, {
-                      size: 'icon-xs',
-                      variant: 'ghost',
-                      onClick: () => {
-                        haptic('tap')
-                        host.navigate(ROUTE_PATH)
-                      },
-                      children: jsx(Codicon, { name: 'screen-full', size: 13 }),
-                    }),
+                  jsx('span', {
+                    className: 'truncate text-sm font-semibold',
+                    children: 'X Search',
                   }),
                 ],
               }),
+              jsx('div', {
+                className: 'flex shrink-0 items-center gap-1',
+                children: rateLimitButton,
+              }),
+            ],
+          }),
+          jsx(SegmentedControl, {
+            value: activeTab,
+            onChange: handleTabChange,
+            options: SIDEBAR_TAB_OPTIONS,
+            sizing: 'equal',
+          }),
         ],
       }),
       statusError
@@ -1744,14 +1764,14 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
               children: jsx(CredentialsCard, {
                 ctx,
                 status,
-                compact,
+                compact: true,
                 onSaved: () => loadStatus(),
                 onOpenExternal: handleOpenExternal,
                 onOpenGlobalSettings: openAgentSettings,
               }),
             }),
           })
-        : activeTab === 'settings' && !compact
+        : activeTab === 'settings'
           ? jsx(ScrollArea, {
               className: 'min-h-0 w-full flex-1',
               children: jsx('div', {
@@ -1767,58 +1787,8 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
                 }),
               }),
             })
-          : activeTab === 'post' && !compact
+          : activeTab === 'counts'
             ? jsxs('div', {
-                className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden',
-                children: [
-                  jsxs('form', {
-                    className: 'flex min-w-0 shrink-0 flex-wrap items-center gap-2',
-                    onSubmit: (e) => {
-                      e.preventDefault()
-                      haptic('tap')
-                      void executeQuery({ kind: 'post' })
-                    },
-                    children: [
-                      jsx('div', {
-                        className: 'min-w-0 flex-1',
-                        children: jsx(SearchField, {
-                          variant: 'box',
-                          value: postLookupInput,
-                          onChange: setPostLookupInput,
-                          onClear: () => setPostLookupInput(''),
-                          placeholder:
-                            'Paste post URL (https://x.com/user/status/...) or numeric ID',
-                          loading,
-                        }),
-                      }),
-                      jsx(Button, {
-                        type: 'submit',
-                        loading,
-                        children: 'Lookup',
-                      }),
-                    ],
-                  }),
-                  errorMsg
-                    ? jsx('div', {
-                        className: 'shrink-0',
-                        children: jsx(ErrorState, {
-                          title: 'Lookup error',
-                          description: errorMsg,
-                          children: jsx(Button, {
-                            size: 'xs',
-                            variant: 'ghost',
-                            onClick: () => setErrorMsg(null),
-                            children: 'Dismiss',
-                          }),
-                        }),
-                      })
-                    : null,
-                  jsx(Separator, { className: 'shrink-0' }),
-                  renderResultsArea('post'),
-                ],
-              })
-            : activeTab === 'counts' && !compact
-              ? jsxs('div', {
                   className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden',
                   children: [
                     jsxs('form', {
@@ -1938,7 +1908,7 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
                             jsx('div', {
                               className: 'min-w-0 flex-1',
                               children: jsx(SearchField, {
-                                variant: compact ? 'underline' : 'box',
+                                variant: 'box',
                                 value: query,
                                 onChange: setQuery,
                                 onClear: () => setQuery(''),
@@ -1950,175 +1920,147 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
                             }),
                             jsx(Button, {
                               type: 'submit',
-                              size: compact ? 'sm' : 'default',
+                              size: 'sm',
                               loading,
-                              children: 'Search',
+                              children: 'Go',
                             }),
-                            !compact
-                              ? jsx(Button, {
-                                  size: 'sm',
-                                  variant: showFilters ? 'secondary' : 'outline',
-                                  onClick: () => setShowFilters((v) => !v),
-                                  children: jsxs('span', {
-                                    className: 'flex items-center gap-1.5',
-                                    children: [
-                                      jsx(Codicon, { name: 'filter', size: 12 }),
-                                      'Filters',
-                                      activeFilterCount > 0
-                                        ? jsx(Badge, {
-                                            variant: 'muted',
-                                            children: String(activeFilterCount),
-                                          })
-                                        : null,
-                                    ],
-                                  }),
-                                })
-                              : null,
-                          ],
-                        }),
-                        compact
-                          ? jsxs('div', {
-                              className: 'flex min-w-0 flex-wrap items-center gap-1',
-                              children: OPERATOR_CHIPS.slice(0, 3).map((chip) => {
-                                const active = hasQueryToken(query, chip.token)
-                                return jsx(
-                                  Tip,
-                                  {
-                                    label: chip.hint,
-                                    children: jsx(Button, {
-                                      size: 'xs',
-                                      variant: active ? 'secondary' : 'chip',
-                                      onClick: () => {
-                                        haptic('selection')
-                                        setQuery((prev) =>
-                                          toggleQueryToken(prev, chip.token),
-                                        )
-                                      },
-                                      children: chip.label,
-                                    }),
-                                  },
-                                  chip.token,
-                                )
-                              }),
-                            })
-                          : showFilters
-                            ? jsxs('div', {
-                                className:
-                                  'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-2.5',
+                            jsx(Button, {
+                              size: 'sm',
+                              variant: showFilters ? 'secondary' : 'outline',
+                              onClick: () => setShowFilters((v) => !v),
+                              children: jsxs('span', {
+                                className: 'flex items-center gap-1',
                                 children: [
-                                  jsxs('div', {
-                                    className: 'flex min-w-0 flex-wrap items-center gap-2',
-                                    children: [
-                                      jsx(SegmentedControl, {
-                                        value: searchScope,
-                                        onChange: setSearchScope,
-                                        options: SEARCH_SCOPE_OPTIONS,
-                                        sizing: 'content',
-                                      }),
-                                      jsx(SegmentedControl, {
-                                        value: sortOrder,
-                                        onChange: (nextSort) => {
-                                          userChangedSortRef.current = true
-                                          setSortOrder(nextSort)
-                                        },
-                                        options: SORT_OPTIONS,
-                                        sizing: 'content',
-                                      }),
-                                    ],
-                                  }),
-                                  jsxs('div', {
-                                    className: 'flex min-w-0 flex-wrap items-center gap-1.5',
-                                    children: [
-                                      ...OPERATOR_CHIPS.map((chip) => {
-                                        const active = hasQueryToken(query, chip.token)
-                                        return jsx(
-                                          Tip,
-                                          {
-                                            label: chip.hint,
-                                            children: jsx(Button, {
-                                              size: 'xs',
-                                              variant: active ? 'secondary' : 'chip',
-                                              onClick: () => {
-                                                haptic('selection')
-                                                setQuery((prev) =>
-                                                  toggleQueryToken(prev, chip.token),
-                                                )
-                                              },
-                                              children: chip.label,
-                                            }),
-                                          },
-                                          chip.token,
-                                        )
-                                      }),
-                                      jsx(Tip, {
-                                        label: 'Filter by author (from:username)',
-                                        children: jsx(Button, {
-                                          size: 'xs',
-                                          variant: 'chip',
-                                          onClick: () => {
-                                            haptic('selection')
-                                            setQuery((prev) => {
-                                              const trimmed = prev.trimEnd()
-                                              return trimmed ? `${trimmed} from:` : 'from:'
-                                            })
-                                            if (inputRef.current) inputRef.current.focus()
-                                          },
-                                          children: 'From @user',
-                                        }),
-                                      }),
-                                    ],
-                                  }),
-                                  searchScope === 'full_archive'
-                                    ? jsxs('div', {
-                                        className: 'flex min-w-0 flex-col gap-2',
-                                        children: [
-                                          jsx(DatePresetChips, {
-                                            value: datePreset,
-                                            onChange: setDatePreset,
-                                          }),
-                                          datePreset === 'custom'
-                                            ? jsxs('div', {
-                                                className:
-                                                  'flex min-w-0 flex-wrap items-center gap-2',
-                                                children: [
-                                                  jsx('div', {
-                                                    className: 'min-w-0 flex-1',
-                                                    style: { minWidth: '140px' },
-                                                    children: jsx(Input, {
-                                                      type: 'date',
-                                                      value: customStart,
-                                                      onChange: (e) =>
-                                                        setCustomStart(e.target.value),
-                                                      className: 'w-full',
-                                                    }),
-                                                  }),
-                                                  jsx('div', {
-                                                    className: 'min-w-0 flex-1',
-                                                    style: { minWidth: '140px' },
-                                                    children: jsx(Input, {
-                                                      type: 'date',
-                                                      value: customEnd,
-                                                      onChange: (e) =>
-                                                        setCustomEnd(e.target.value),
-                                                      className: 'w-full',
-                                                    }),
-                                                  }),
-                                                ],
-                                              })
-                                            : null,
-                                        ],
+                                  jsx(Codicon, { name: 'filter', size: 12 }),
+                                  activeFilterCount > 0
+                                    ? jsx(Badge, {
+                                        variant: 'muted',
+                                        children: String(activeFilterCount),
                                       })
                                     : null,
                                 ],
-                              })
-                            : null,
+                              }),
+                            }),
+                          ],
+                        }),
+                        showFilters
+                          ? jsxs('div', {
+                              className:
+                                'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-2.5',
+                              children: [
+                                jsxs('div', {
+                                  className: 'flex min-w-0 flex-wrap items-center gap-2',
+                                  children: [
+                                    jsx(SegmentedControl, {
+                                      value: searchScope,
+                                      onChange: setSearchScope,
+                                      options: SEARCH_SCOPE_OPTIONS,
+                                      sizing: 'content',
+                                    }),
+                                    jsx(SegmentedControl, {
+                                      value: sortOrder,
+                                      onChange: (nextSort) => {
+                                        userChangedSortRef.current = true
+                                        setSortOrder(nextSort)
+                                      },
+                                      options: SORT_OPTIONS,
+                                      sizing: 'content',
+                                    }),
+                                  ],
+                                }),
+                                jsxs('div', {
+                                  className: 'flex min-w-0 flex-wrap items-center gap-1.5',
+                                  children: [
+                                    ...OPERATOR_CHIPS.map((chip) => {
+                                      const active = hasQueryToken(query, chip.token)
+                                      return jsx(
+                                        Tip,
+                                        {
+                                          label: chip.hint,
+                                          children: jsx(Button, {
+                                            size: 'xs',
+                                            variant: active ? 'secondary' : 'chip',
+                                            onClick: () => {
+                                              haptic('selection')
+                                              setQuery((prev) =>
+                                                toggleQueryToken(prev, chip.token),
+                                              )
+                                            },
+                                            children: chip.label,
+                                          }),
+                                        },
+                                        chip.token,
+                                      )
+                                    }),
+                                    jsx(Tip, {
+                                      label: 'Filter by author (from:username)',
+                                      children: jsx(Button, {
+                                        size: 'xs',
+                                        variant: 'chip',
+                                        onClick: () => {
+                                          haptic('selection')
+                                          setQuery((prev) => {
+                                            const trimmed = prev.trimEnd()
+                                            return trimmed ? `${trimmed} from:` : 'from:'
+                                          })
+                                          if (inputRef.current) inputRef.current.focus()
+                                        },
+                                        children: 'From @user',
+                                      }),
+                                    }),
+                                  ],
+                                }),
+                                searchScope === 'full_archive'
+                                  ? jsxs('div', {
+                                      className: 'flex min-w-0 flex-col gap-2',
+                                      children: [
+                                        jsx(DatePresetChips, {
+                                          value: datePreset,
+                                          onChange: setDatePreset,
+                                        }),
+                                        datePreset === 'custom'
+                                          ? jsxs('div', {
+                                              className:
+                                                'flex min-w-0 flex-wrap items-center gap-2',
+                                              children: [
+                                                jsx('div', {
+                                                  className: 'min-w-0 flex-1',
+                                                  style: { minWidth: '140px' },
+                                                  children: jsx(Input, {
+                                                    type: 'date',
+                                                    value: customStart,
+                                                    onChange: (e) =>
+                                                      setCustomStart(e.target.value),
+                                                    className: 'w-full',
+                                                  }),
+                                                }),
+                                                jsx('div', {
+                                                  className: 'min-w-0 flex-1',
+                                                  style: { minWidth: '140px' },
+                                                  children: jsx(Input, {
+                                                    type: 'date',
+                                                    value: customEnd,
+                                                    onChange: (e) =>
+                                                      setCustomEnd(e.target.value),
+                                                    className: 'w-full',
+                                                  }),
+                                                }),
+                                              ],
+                                            })
+                                          : null,
+                                      ],
+                                    })
+                                  : null,
+                              ],
+                            })
+                          : null,
                       ],
                     }),
-                    !compact && recentQueries.length > 0
+                    recentQueries.length > 0
                       ? jsxs('div', {
-                          className: 'flex min-w-0 shrink-0 flex-wrap items-center gap-1.5',
+                          className: 'flex min-w-0 shrink-0 flex-wrap items-center gap-1',
                           children: [
-                            ...recentQueries.map((item) =>
+                            ...recentQueries.slice(0, 4).map((item) =>
                               jsx(
                                 Tip,
                                 {
@@ -2127,7 +2069,7 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
                                     size: 'xs',
                                     variant: 'chip',
                                     className: 'truncate',
-                                    style: { maxWidth: '180px' },
+                                    style: { maxWidth: '140px' },
                                     onClick: () => {
                                       setQuery(item)
                                       void executeQuery({
@@ -2186,6 +2128,7 @@ function XSearchWorkspace({ ctx, compact = false, initialTab = 'search' }) {
 
 function StatusBarChip({ ctx }) {
   const [statusInfo, setStatusInfo] = useState({ configured: null, summary: null })
+  const isOpen = useValue($paneOpen)
 
   useEffect(() => {
     let active = true
@@ -2212,22 +2155,24 @@ function StatusBarChip({ ctx }) {
     }
   }, [ctx])
 
+  const actionHint = isOpen ? 'Click to hide sidebar' : 'Click to open sidebar'
   const tipLabel =
     statusInfo.configured === true
-      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''}`
+      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''} · ${actionHint}`
       : statusInfo.configured === false
-        ? 'X Search · Click to add X_BEARER_TOKEN'
-        : 'X Search'
+        ? `X Search · Add X_BEARER_TOKEN · ${actionHint}`
+        : `X Search · ${actionHint}`
 
   return jsx(Tip, {
     label: tipLabel,
     children: jsxs('button', {
       type: 'button',
-      className:
-        'flex items-center gap-1.5 px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
+      className: isOpen
+        ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+        : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
       onClick: () => {
         haptic('tap')
-        host.navigate(ROUTE_PATH)
+        toggleSidebarPane(ctx, statusInfo.configured === false ? 'settings' : 'search')
       },
       children: [
         jsx(StatusDot, {
@@ -2249,18 +2194,8 @@ export default {
   name: 'X Search',
   defaultEnabled: false,
   register(ctx) {
-    ctx.registerMany([
-      {
-        id: 'page',
-        area: ROUTES_AREA,
-        data: { path: ROUTE_PATH },
-        render: () => jsx(XSearchWorkspace, { ctx, compact: false }),
-      },
-      {
-        id: 'nav',
-        area: SIDEBAR_NAV_AREA,
-        data: { path: ROUTE_PATH, label: 'X Search', codicon: 'search' },
-      },
+    disposingPlugin = false
+    const contributions = [
       {
         id: 'open',
         area: PALETTE_AREA,
@@ -2268,7 +2203,7 @@ export default {
           id: 'x-search.open',
           label: 'Open X Search',
           keywords: ['x', 'twitter', 'search', 'posts', 'archive'],
-          run: () => host.navigate(ROUTE_PATH),
+          run: () => openSidebarPane(ctx, 'search'),
         },
       },
       {
@@ -2278,7 +2213,7 @@ export default {
           id: 'x-search.settings',
           label: 'X Search: Credentials & Logs',
           keywords: ['x', 'twitter', 'token', 'credentials', 'logs', 'settings'],
-          run: () => host.navigate(AGENT_SETTINGS_PATH),
+          run: () => openSidebarPane(ctx, 'settings'),
         },
       },
       {
@@ -2286,18 +2221,11 @@ export default {
         area: KEYBINDS_AREA,
         data: {
           id: 'x-search.open',
-          label: 'Open X Search',
+          label: 'Toggle X Search Sidebar',
           category: 'X Search',
           defaults: ['mod+shift+x'],
-          run: () => host.navigate(ROUTE_PATH),
+          run: () => toggleSidebarPane(ctx, 'search'),
         },
-      },
-      {
-        id: 'pane',
-        area: PANES_AREA,
-        title: 'X Search',
-        data: { placement: 'right', width: '340px' },
-        render: () => jsx(XSearchWorkspace, { ctx, compact: true }),
       },
       {
         id: 'chip',
@@ -2305,6 +2233,37 @@ export default {
         order: 125,
         render: () => jsx(StatusBarChip, { ctx }),
       },
-    ])
+    ]
+
+    if (typeof host.openWorkspace !== 'function') {
+      contributions.unshift({
+        id: 'pane',
+        area: PANES_AREA,
+        title: 'X Search',
+        data: { placement: 'right', width: '360px' },
+        render: () => jsx(XSearchWorkspace, { ctx, compact: true }),
+      })
+    }
+
+    ctx.registerMany(contributions)
+
+    if (typeof ctx.onDispose === 'function') {
+      ctx.onDispose(() => {
+        disposingPlugin = true
+        try {
+          closeSidebarPane(ctx, { persist: false })
+        } finally {
+          disposingPlugin = false
+        }
+      })
+    }
+
+    if (
+      typeof host.openWorkspace === 'function' &&
+      ctx.storage &&
+      ctx.storage.get(STORAGE_PANE_OPEN_KEY, true)
+    ) {
+      openSidebarPane(ctx, 'search')
+    }
   },
 }
