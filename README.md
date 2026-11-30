@@ -114,6 +114,9 @@ This repo also includes a native [Hermes Desktop Plugin SDK](https://hermes-agen
 For local Desktop UI development with live hot-reload:
 ```bash
 ln -s /path/to/x-search-tool ~/.hermes/plugins/x-search
+
+# Edit modular sources under desktop-src/ and rebuild desktop/plugin.js:
+node scripts/build_desktop_plugin.mjs
 ```
 Then enable **X Search** in **Capabilities → Plugins** and configure `X_BEARER_TOKEN` in **Settings → Plugins → X Search**.
 

@@ -1,3 +1,6 @@
+// Generated from desktop-src/ via `node scripts/build_desktop_plugin.mjs`.
+// Edit modules in desktop-src/ and re-run the build script; do not edit by hand.
+
 import {
   Badge,
   Button,
@@ -31,90 +34,26 @@ import {
   relativeTime,
   useValue,
 } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
+// ── config.js ───────────────────────────────────────────
 const PLUGIN_ID = 'x-search'
 const PANE_ID = `${PLUGIN_ID}:pane`
 const WORKSPACE_PANE_ID = `plugin-workspace:${PLUGIN_ID}`
 const AGENT_SETTINGS_PATH = '/settings?tab=plugins&agent=x-search'
 const DEV_PORTAL_URL = 'https://developer.x.com/en/portal/dashboard'
+
 const STORAGE_RECENT_KEY = 'recentQueries'
 const STORAGE_PANE_OPEN_KEY = 'paneOpen'
 const MAX_RECENT_QUERIES = 8
 const MAX_ACCUMULATED_POSTS = 1000
-
-const $activeTab = atom('search')
-const $paneOpen = atom(false)
-
-let activePaneCloser = null
-let disposingPlugin = false
-
-const SIDEBAR_TAB_OPTIONS = [
-  { id: 'search', label: 'Search' },
-  { id: 'counts', label: 'Trends' },
-  { id: 'settings', label: 'Settings' },
-]
-
-function closeSidebarPane(ctx, { persist = true } = {}) {
-  const closer = activePaneCloser
-  activePaneCloser = null
-  $paneOpen.set(false)
-  if (persist && ctx && ctx.storage) {
-    ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
-  }
-  if (typeof closer === 'function') {
-    closer()
-  }
-}
-
-function openSidebarPane(ctx, tab = 'search') {
-  $activeTab.set(tab)
-  if (typeof host.openWorkspace === 'function') {
-    if (activePaneCloser) {
-      $paneOpen.set(true)
-      if (typeof host.revealPane === 'function') {
-        host.revealPane(WORKSPACE_PANE_ID)
-      }
-      return
-    }
-    const close = host.openWorkspace(PLUGIN_ID, {
-      title: 'X Search',
-      dock: { pane: 'workspace', pos: 'right' },
-      minWidth: '22rem',
-      render: () => jsx(XSearchWorkspace, { ctx, compact: true }),
-      onClose: () => {
-        activePaneCloser = null
-        $paneOpen.set(false)
-        if (!disposingPlugin && ctx && ctx.storage) {
-          ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
-        }
-      },
-    })
-    activePaneCloser = close
-    $paneOpen.set(true)
-    if (ctx && ctx.storage) {
-      ctx.storage.set(STORAGE_PANE_OPEN_KEY, true)
-    }
-    return
-  }
-  if (typeof host.undismissPane === 'function') {
-    host.undismissPane(PANE_ID)
-  }
-  if (typeof host.revealPane === 'function') {
-    host.revealPane(PANE_ID)
-  } else if (ctx && typeof ctx.runAction === 'function') {
-    void ctx.runAction('view.toggleRightSidebar')
-  }
-}
-
-function toggleSidebarPane(ctx, tab = 'search') {
-  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
-    closeSidebarPane(ctx, { persist: true })
-    return
-  }
-  openSidebarPane(ctx, tab)
-}
 
 const ALLOWED_EXTERNAL_HOSTS = new Set([
   'x.com',
@@ -123,6 +62,12 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   'www.twitter.com',
   'developer.x.com',
 ])
+
+const SIDEBAR_TAB_OPTIONS = [
+  { id: 'search', label: 'Search' },
+  { id: 'counts', label: 'Trends' },
+  { id: 'settings', label: 'Settings' },
+]
 
 const SEARCH_SCOPE_OPTIONS = [
   { id: 'recent', label: 'Last 7 Days' },
@@ -200,6 +145,7 @@ const ENDPOINT_LABELS = {
 const POST_URL_RE = /^https?:\/\/(?:www\.)?(?:x|twitter)\.com\/[^/]+\/status(?:es)?\/\d{1,30}/i
 const NUMERIC_ID_RE = /^\d{10,30}$/
 
+// ── formatters.js ───────────────────────────────────────────
 function isDirectPostLookup(value) {
   const trimmed = (value || '').trim()
   return POST_URL_RE.test(trimmed) || NUMERIC_ID_RE.test(trimmed)
@@ -300,6 +246,510 @@ function countActiveOperators(currentQuery) {
   return OPERATOR_CHIPS.filter((c) => hasQueryToken(currentQuery, c.token)).length
 }
 
+// ── pane-state.js ───────────────────────────────────────────
+const $activeTab = atom('search')
+const $paneOpen = atom(false)
+
+let activePaneCloser = null
+let disposingPlugin = false
+
+function resetDisposingState() {
+  disposingPlugin = false
+}
+
+function closeSidebarPane(ctx, { persist = true } = {}) {
+  const closer = activePaneCloser
+  activePaneCloser = null
+  $paneOpen.set(false)
+  if (persist && ctx && ctx.storage) {
+    ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+  }
+  if (typeof closer === 'function') {
+    closer()
+  }
+}
+
+function disposeSidebarPane(ctx) {
+  disposingPlugin = true
+  try {
+    closeSidebarPane(ctx, { persist: false })
+  } finally {
+    disposingPlugin = false
+  }
+}
+
+function openSidebarPane(ctx, renderPane, tab = 'search') {
+  $activeTab.set(tab)
+  if (typeof host.openWorkspace === 'function') {
+    if (activePaneCloser) {
+      $paneOpen.set(true)
+      if (typeof host.revealPane === 'function') {
+        host.revealPane(WORKSPACE_PANE_ID)
+      }
+      return
+    }
+    const close = host.openWorkspace(PLUGIN_ID, {
+      title: 'X Search',
+      dock: { pane: 'workspace', pos: 'right' },
+      minWidth: '22rem',
+      render: renderPane,
+      onClose: () => {
+        activePaneCloser = null
+        $paneOpen.set(false)
+        if (!disposingPlugin && ctx && ctx.storage) {
+          ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+        }
+      },
+    })
+    activePaneCloser = close
+    $paneOpen.set(true)
+    if (ctx && ctx.storage) {
+      ctx.storage.set(STORAGE_PANE_OPEN_KEY, true)
+    }
+    return
+  }
+  if (typeof host.undismissPane === 'function') {
+    host.undismissPane(PANE_ID)
+  }
+  if (typeof host.revealPane === 'function') {
+    host.revealPane(PANE_ID)
+  } else if (ctx && typeof ctx.runAction === 'function') {
+    void ctx.runAction('view.toggleRightSidebar')
+  }
+}
+
+function toggleSidebarPane(ctx, renderPane, tab = 'search') {
+  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
+    closeSidebarPane(ctx, { persist: true })
+    return
+  }
+  openSidebarPane(ctx, renderPane, tab)
+}
+
+// ── hooks/use-x-status.js ───────────────────────────────────────────
+function useXStatus(ctx, { onDefaultSort } = {}) {
+  const [status, setStatus] = useState(null)
+  const [statusError, setStatusError] = useState(null)
+  const [refreshingLimits, setRefreshingLimits] = useState(false)
+  const [restartingGateway, setRestartingGateway] = useState(false)
+
+  const isMountedRef = useRef(true)
+  const statusSeqRef = useRef(0)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  const loadStatus = useCallback(
+    async ({ resetSortOverride = false } = {}) => {
+      const seq = ++statusSeqRef.current
+      try {
+        const res = await ctx.rest('/status')
+        if (!isMountedRef.current || seq !== statusSeqRef.current) return
+        setStatus(res)
+        setStatusError(null)
+        if (onDefaultSort && res && res.settings && res.settings.default_sort_order) {
+          onDefaultSort(res.settings.default_sort_order, { resetSortOverride })
+        }
+      } catch (err) {
+        if (!isMountedRef.current || seq !== statusSeqRef.current) return
+        setStatus(null)
+        setStatusError(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [ctx, onDefaultSort],
+  )
+
+  useEffect(() => {
+    void loadStatus()
+    return ctx.onEvent('plugin.x-search.settings.changed', () => {
+      void loadStatus({ resetSortOverride: true })
+    })
+  }, [ctx, loadStatus])
+
+  const refreshRateLimits = useCallback(async () => {
+    setRefreshingLimits(true)
+    try {
+      const res = await ctx.rest('/rate-limits')
+      if (!isMountedRef.current) return
+      if (res && res.ok && res.rate_limits) {
+        setStatus((prev) => (prev ? { ...prev, rate_limits: res.rate_limits } : prev))
+      }
+    } catch (err) {
+      host.notifyError(err, 'Failed to refresh X API rate limits')
+    } finally {
+      if (isMountedRef.current) setRefreshingLimits(false)
+    }
+  }, [ctx])
+
+  const restartGateway = useCallback(async () => {
+    haptic('tap')
+    setRestartingGateway(true)
+    try {
+      await host.restartGateway()
+      if (isMountedRef.current) {
+        await loadStatus()
+      }
+    } catch (err) {
+      host.notifyError(err, 'Failed to restart Hermes gateway')
+    } finally {
+      if (isMountedRef.current) setRestartingGateway(false)
+    }
+  }, [loadStatus])
+
+  const openExternal = useCallback(
+    async (url) => {
+      if (!url) return
+      let parsed
+      try {
+        parsed = new URL(url)
+      } catch {
+        host.notifyError(new Error('Invalid URL'), 'Cannot open invalid URL')
+        return
+      }
+      if (
+        parsed.protocol !== 'https:' ||
+        !ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname.toLowerCase())
+      ) {
+        host.notifyError(
+          new Error('Blocked non-X URL'),
+          'Only https://x.com, twitter.com, or developer.x.com links can be opened.',
+        )
+        return
+      }
+      haptic('tap')
+      const ok = await ctx.os.openExternal(parsed.toString())
+      if (!ok) {
+        host.notifyError(new Error('openExternal returned false'), 'Failed to open URL')
+      }
+    },
+    [ctx],
+  )
+
+  const sendToComposer = useCallback(
+    async (text) => {
+      haptic('tap')
+      try {
+        const inserted = await host.composer.insertText(null, text, { mode: 'block' })
+        if (inserted) {
+          host.composer.focus(null)
+          return
+        }
+      } catch {
+        // Fall through to clipboard fallback when no composer is active.
+      }
+      await ctx.os.writeClipboard(text)
+      host.notify({
+        kind: 'info',
+        message: 'No active chat composer visible — copied to clipboard.',
+        action: {
+          label: 'New Chat',
+          onClick: () => host.newChat(),
+        },
+      })
+    },
+    [ctx],
+  )
+
+  const openAgentSettings = useCallback(() => {
+    haptic('tap')
+    host.navigate(AGENT_SETTINGS_PATH || pluginSettingsHref())
+  }, [])
+
+  const openPluginsPage = useCallback(() => {
+    haptic('tap')
+    if (typeof ctx.runAction === 'function') {
+      void ctx.runAction('nav.capabilities')
+    } else {
+      host.navigate('/capabilities')
+    }
+  }, [ctx])
+
+  return {
+    status,
+    statusError,
+    refreshingLimits,
+    restartingGateway,
+    loadStatus,
+    refreshRateLimits,
+    restartGateway,
+    openExternal,
+    sendToComposer,
+    openAgentSettings,
+    openPluginsPage,
+  }
+}
+
+// ── hooks/use-x-search.js ───────────────────────────────────────────
+function useXSearch(ctx, { onQueryComplete } = {}) {
+  const [searchScope, setSearchScope] = useState('recent')
+  const [query, setQuery] = useState('')
+  const [sortOrder, setSortOrder] = useState('recency')
+  const [showFilters, setShowFilters] = useState(false)
+  const [datePreset, setDatePreset] = useState('any')
+  const [customStart, setCustomStart] = useState('')
+  const [customEnd, setCustomEnd] = useState('')
+
+  const [countsScope, setCountsScope] = useState('recent')
+  const [granularity, setGranularity] = useState('day')
+  const [countsDatePreset, setCountsDatePreset] = useState('any')
+  const [countsCustomStart, setCountsCustomStart] = useState('')
+  const [countsCustomEnd, setCountsCustomEnd] = useState('')
+
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState(null)
+  const [resultKind, setResultKind] = useState(null)
+  const [errorMsg, setErrorMsg] = useState(null)
+  const [recentQueries, setRecentQueries] = useState(() => {
+    const saved = ctx.storage.get(STORAGE_RECENT_KEY, [])
+    return Array.isArray(saved) ? saved : []
+  })
+
+  const isMountedRef = useRef(true)
+  const searchSeqRef = useRef(0)
+  const userChangedSortRef = useRef(false)
+  const lastSearchRef = useRef(null)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  const syncDefaultSort = useCallback((defaultSort, { resetSortOverride = false } = {}) => {
+    if (resetSortOverride) {
+      userChangedSortRef.current = false
+    }
+    if (!userChangedSortRef.current && defaultSort) {
+      setSortOrder(defaultSort)
+    }
+  }, [])
+
+  const updateSortOrder = useCallback((nextSort) => {
+    userChangedSortRef.current = true
+    setSortOrder(nextSort)
+  }, [])
+
+  const recordRecentQuery = useCallback(
+    (q) => {
+      const trimmed = q.trim()
+      if (!trimmed) return
+      setRecentQueries((prev) => {
+        const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(
+          0,
+          MAX_RECENT_QUERIES,
+        )
+        ctx.storage.set(STORAGE_RECENT_KEY, next)
+        return next
+      })
+    },
+    [ctx],
+  )
+
+  const clearRecentQueries = useCallback(() => {
+    haptic('tap')
+    setRecentQueries([])
+    ctx.storage.remove(STORAGE_RECENT_KEY)
+  }, [ctx])
+
+  const resetResults = useCallback(() => {
+    searchSeqRef.current += 1
+    lastSearchRef.current = null
+    setLoading(false)
+    setResult(null)
+    setResultKind(null)
+    setErrorMsg(null)
+  }, [])
+
+  const executeQuery = useCallback(
+    async ({ kind = 'search', overrideQuery, nextToken = null, append = false } = {}) => {
+      const snapshot = append && lastSearchRef.current ? lastSearchRef.current : null
+      const activeKind = snapshot ? snapshot.kind : kind
+      const rawInput = snapshot
+        ? snapshot.query
+        : overrideQuery != null
+          ? overrideQuery
+          : query
+      const activeQuery = rawInput.trim()
+
+      if (!activeQuery) {
+        setErrorMsg('Enter a search query or paste an X status URL / ID first.')
+        return
+      }
+
+      const resolvedKind =
+        activeKind === 'search' && isDirectPostLookup(activeQuery) ? 'post' : activeKind
+      const activeScope = snapshot
+        ? snapshot.scope
+        : resolvedKind === 'counts'
+          ? countsScope
+          : searchScope
+      const activeSort = snapshot ? snapshot.sortOrder : sortOrder
+      const activeGranularity = snapshot ? snapshot.granularity : granularity
+      const dates = snapshot
+        ? { startTime: snapshot.startTime, endTime: snapshot.endTime }
+        : resolvedKind === 'counts'
+          ? resolveDateRange(countsDatePreset, countsCustomStart, countsCustomEnd)
+          : resolveDateRange(datePreset, customStart, customEnd)
+
+      const seq = ++searchSeqRef.current
+      if (!append) {
+        lastSearchRef.current = {
+          kind: resolvedKind,
+          query: activeQuery,
+          scope: activeScope,
+          sortOrder: activeSort,
+          granularity: activeGranularity,
+          startTime: dates.startTime,
+          endTime: dates.endTime,
+        }
+        if (resolvedKind === 'search') {
+          recordRecentQuery(activeQuery)
+        }
+      }
+
+      setLoading(true)
+      setErrorMsg(null)
+
+      try {
+        let data
+        if (resolvedKind === 'post') {
+          data = await ctx.rest('/post', {
+            method: 'POST',
+            body: { post_id_or_url: activeQuery },
+          })
+        } else if (resolvedKind === 'counts') {
+          data = await ctx.rest('/counts', {
+            method: 'POST',
+            body: {
+              query: activeQuery,
+              granularity: activeGranularity,
+              start_time: activeScope === 'full_archive' ? dates.startTime : null,
+              end_time: activeScope === 'full_archive' ? dates.endTime : null,
+              full_archive: activeScope === 'full_archive',
+            },
+          })
+        } else {
+          data = await ctx.rest('/search', {
+            method: 'POST',
+            body: {
+              mode: activeScope,
+              query: activeQuery,
+              sort_order: activeSort,
+              next_token: nextToken,
+              start_time: activeScope === 'full_archive' ? dates.startTime : null,
+              end_time: activeScope === 'full_archive' ? dates.endTime : null,
+            },
+          })
+        }
+
+        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+
+        if (!data || data.ok === false) {
+          const hint = data && data.hint ? ` ${data.hint}` : ''
+          setErrorMsg(`${(data && data.error) || 'Request failed.'}${hint}`)
+          if (!append) {
+            setResult(null)
+            setResultKind(null)
+          }
+          return
+        }
+
+        setResultKind(resolvedKind)
+        if (append && Array.isArray(data.posts)) {
+          setResult((prev) => {
+            const prevPosts = prev && Array.isArray(prev.posts) ? prev.posts : []
+            const seen = new Set(prevPosts.map((p) => p.id))
+            const merged = [...prevPosts]
+            for (const p of data.posts) {
+              if (!seen.has(p.id)) {
+                seen.add(p.id)
+                merged.push(p)
+              }
+              if (merged.length >= MAX_ACCUMULATED_POSTS) break
+            }
+            return {
+              ...data,
+              posts: merged,
+              result_count: merged.length,
+              next_token:
+                merged.length >= MAX_ACCUMULATED_POSTS ? null : data.next_token,
+            }
+          })
+        } else {
+          setResult(data)
+        }
+        if (onQueryComplete) void onQueryComplete()
+      } catch (err) {
+        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (isMountedRef.current && seq === searchSeqRef.current) {
+          setLoading(false)
+        }
+      }
+    },
+    [
+      countsCustomEnd,
+      countsCustomStart,
+      countsDatePreset,
+      countsScope,
+      ctx,
+      customEnd,
+      customStart,
+      datePreset,
+      granularity,
+      onQueryComplete,
+      query,
+      recordRecentQuery,
+      searchScope,
+      sortOrder,
+    ],
+  )
+
+  return {
+    searchScope,
+    setSearchScope,
+    query,
+    setQuery,
+    sortOrder,
+    updateSortOrder,
+    syncDefaultSort,
+    showFilters,
+    setShowFilters,
+    datePreset,
+    setDatePreset,
+    customStart,
+    setCustomStart,
+    customEnd,
+    setCustomEnd,
+    countsScope,
+    setCountsScope,
+    granularity,
+    setGranularity,
+    countsDatePreset,
+    setCountsDatePreset,
+    countsCustomStart,
+    setCountsCustomStart,
+    countsCustomEnd,
+    setCountsCustomEnd,
+    loading,
+    result,
+    resultKind,
+    errorMsg,
+    setErrorMsg,
+    recentQueries,
+    clearRecentQueries,
+    resetResults,
+    executeQuery,
+  }
+}
+
+// ── components/date-preset-chips.js ───────────────────────────────────────────
 function DatePresetChips({ value, onChange }) {
   return jsx('div', {
     className: 'flex min-w-0 flex-wrap items-center gap-1',
@@ -321,6 +771,40 @@ function DatePresetChips({ value, onChange }) {
   })
 }
 
+function CustomDateRangeInputs({
+  startValue,
+  onStartChange,
+  endValue,
+  onEndChange,
+}) {
+  return jsxs('div', {
+    className: 'flex min-w-0 flex-wrap items-center gap-2',
+    children: [
+      jsx('div', {
+        className: 'min-w-0 flex-1',
+        style: { minWidth: '140px' },
+        children: jsx(Input, {
+          type: 'date',
+          value: startValue,
+          onChange: (e) => onStartChange(e.target.value),
+          className: 'w-full',
+        }),
+      }),
+      jsx('div', {
+        className: 'min-w-0 flex-1',
+        style: { minWidth: '140px' },
+        children: jsx(Input, {
+          type: 'date',
+          value: endValue,
+          onChange: (e) => onEndChange(e.target.value),
+          className: 'w-full',
+        }),
+      }),
+    ],
+  })
+}
+
+// ── components/post-card.js ───────────────────────────────────────────
 function PostSkeletonList() {
   return jsxs('div', {
     className: 'flex min-w-0 flex-col gap-3 pb-4',
@@ -348,7 +832,7 @@ function PostSkeletonList() {
   })
 }
 
-function PostCard({ post, compact, onOpenExternal, onSendToComposer }) {
+function PostCard({ post, onOpenExternal, onSendToComposer }) {
   const author = post.author
   const metrics = post.metrics
   const authorLabel = author ? `${author.name} (@${author.username})` : 'Anonymous'
@@ -391,18 +875,16 @@ function PostCard({ post, compact, onOpenExternal, onSendToComposer }) {
             ? jsxs('div', {
                 className: 'flex min-w-0 flex-wrap items-center gap-2.5',
                 children: [
+                  jsx('span', { children: `${formatCount(metrics.like_count, true)} likes` }),
                   jsx('span', {
-                    children: `${formatCount(metrics.like_count, compact)} likes`,
+                    children: `${formatCount(metrics.retweet_count, true)} reposts`,
                   }),
                   jsx('span', {
-                    children: `${formatCount(metrics.retweet_count, compact)} reposts`,
-                  }),
-                  jsx('span', {
-                    children: `${formatCount(metrics.reply_count, compact)} replies`,
+                    children: `${formatCount(metrics.reply_count, true)} replies`,
                   }),
                   metrics.impression_count != null
                     ? jsx('span', {
-                        children: `${formatCount(metrics.impression_count, compact)} views`,
+                        children: `${formatCount(metrics.impression_count, true)} views`,
                       })
                     : null,
                 ],
@@ -414,44 +896,26 @@ function PostCard({ post, compact, onOpenExternal, onSendToComposer }) {
               jsx(Tip, {
                 label: 'Insert post into active chat composer',
                 children: jsx(Button, {
-                  size: compact ? 'icon-xs' : 'xs',
+                  size: 'icon-xs',
                   variant: 'ghost',
-                  onClick: () =>
-                    void onSendToComposer(formatPostForComposer(post, false)),
-                  children: compact
-                    ? jsx(Codicon, { name: 'comment-discussion', size: 13 })
-                    : jsxs('span', {
-                        className: 'flex items-center gap-1',
-                        children: [
-                          jsx(Codicon, { name: 'comment-discussion', size: 12 }),
-                          'Insert',
-                        ],
-                      }),
+                  onClick: () => void onSendToComposer(formatPostForComposer(post, false)),
+                  children: jsx(Codicon, { name: 'comment-discussion', size: 13 }),
                 }),
               }),
               jsx(Tip, {
                 label: 'Ask Hermes to analyze this post',
                 children: jsx(Button, {
-                  size: compact ? 'icon-xs' : 'xs',
+                  size: 'icon-xs',
                   variant: 'secondary',
-                  onClick: () =>
-                    void onSendToComposer(formatPostForComposer(post, true)),
-                  children: compact
-                    ? jsx(Codicon, { name: 'sparkle', size: 13 })
-                    : jsxs('span', {
-                        className: 'flex items-center gap-1',
-                        children: [
-                          jsx(Codicon, { name: 'sparkle', size: 12 }),
-                          'Ask Hermes',
-                        ],
-                      }),
+                  onClick: () => void onSendToComposer(formatPostForComposer(post, true)),
+                  children: jsx(Codicon, { name: 'sparkle', size: 13 }),
                 }),
               }),
               post.url
                 ? jsx(CopyButton, {
                     text: post.url,
                     label: 'Copy URL',
-                    appearance: compact ? 'icon' : 'button',
+                    appearance: 'icon',
                     buttonSize: 'xs',
                   })
                 : null,
@@ -459,12 +923,10 @@ function PostCard({ post, compact, onOpenExternal, onSendToComposer }) {
                 ? jsx(Tip, {
                     label: 'Open on X',
                     children: jsx(Button, {
-                      size: compact ? 'icon-xs' : 'xs',
+                      size: 'icon-xs',
                       variant: 'ghost',
                       onClick: () => void onOpenExternal(post.url),
-                      children: compact
-                        ? jsx(Codicon, { name: 'link-external', size: 13 })
-                        : 'Open',
+                      children: jsx(Codicon, { name: 'link-external', size: 13 }),
                     }),
                   })
                 : null,
@@ -476,6 +938,7 @@ function PostCard({ post, compact, onOpenExternal, onSendToComposer }) {
   })
 }
 
+// ── components/counts-view.js ───────────────────────────────────────────
 function CountsView({ data, onSendToComposer }) {
   const buckets = Array.isArray(data.buckets) ? data.buckets : []
   const maxBucket = buckets.reduce(
@@ -509,20 +972,15 @@ function CountsView({ data, onSendToComposer }) {
               jsx(Badge, { variant: 'muted', children: data.granularity || 'day' }),
               jsx(Badge, {
                 variant: 'outline',
-                children:
-                  data.scope === 'full_archive' ? 'Full Archive' : 'Last 7 Days',
+                children: data.scope === 'full_archive' ? 'Full Archive' : 'Last 7 Days',
               }),
               jsx(Button, {
                 size: 'xs',
                 variant: 'secondary',
-                onClick: () =>
-                  void onSendToComposer(formatCountsForComposer(data)),
+                onClick: () => void onSendToComposer(formatCountsForComposer(data)),
                 children: jsxs('span', {
                   className: 'flex items-center gap-1',
-                  children: [
-                    jsx(Codicon, { name: 'sparkle', size: 12 }),
-                    'Ask Hermes',
-                  ],
+                  children: [jsx(Codicon, { name: 'sparkle', size: 12 }), 'Ask Hermes'],
                 }),
               }),
             ],
@@ -542,7 +1000,10 @@ function CountsView({ data, onSendToComposer }) {
                   'flex min-w-0 items-end gap-1 overflow-hidden rounded-md border border-(--ui-stroke-secondary) p-3',
                 style: { height: '104px' },
                 children: buckets.slice(-30).map((b, idx) => {
-                  const pct = Math.max(8, Math.round(((b.tweet_count || 0) / maxBucket) * 100))
+                  const pct = Math.max(
+                    8,
+                    Math.round(((b.tweet_count || 0) / maxBucket) * 100),
+                  )
                   return jsx(
                     Tip,
                     {
@@ -590,6 +1051,7 @@ function CountsView({ data, onSendToComposer }) {
   })
 }
 
+// ── components/rate-limit-popover.js ───────────────────────────────────────────
 function RateLimitPopover({ rateLimits, activeEndpoint, refreshing, onRefresh }) {
   const activeEntry = rateLimits && rateLimits[activeEndpoint]
   const hasActive = Boolean(activeEntry && activeEntry.tracked)
@@ -623,10 +1085,7 @@ function RateLimitPopover({ rateLimits, activeEndpoint, refreshing, onRefresh })
             jsxs('div', {
               className: 'flex items-center justify-between gap-2',
               children: [
-                jsx('span', {
-                  className: 'font-semibold',
-                  children: 'X API Rate Limits',
-                }),
+                jsx('span', { className: 'font-semibold', children: 'X API Rate Limits' }),
                 jsx(Button, {
                   size: 'xs',
                   variant: 'outline',
@@ -671,6 +1130,7 @@ function RateLimitPopover({ rateLimits, activeEndpoint, refreshing, onRefresh })
   })
 }
 
+// ── components/credentials-card.js ───────────────────────────────────────────
 function CredentialsCard({
   ctx,
   status,
@@ -785,10 +1245,7 @@ function CredentialsCard({
             onClick: () => void onOpenExternal(DEV_PORTAL_URL),
             children: jsxs('span', {
               className: 'flex items-center gap-1',
-              children: [
-                jsx(Codicon, { name: 'link-external', size: 12 }),
-                'Get Token',
-              ],
+              children: [jsx(Codicon, { name: 'link-external', size: 12 }), 'Get Token'],
             }),
           }),
         ],
@@ -882,6 +1339,483 @@ function CredentialsCard({
   })
 }
 
+// ── components/results-area.js ───────────────────────────────────────────
+function ResultsArea({
+  kindForEmpty,
+  loading,
+  result,
+  resultKind,
+  onSelectStarter,
+  onLoadMore,
+  onOpenExternal,
+  onSendToComposer,
+}) {
+  return jsx(ScrollArea, {
+    className: 'min-h-0 w-full flex-1',
+    children: jsx('div', {
+      className: 'min-w-0 w-full pr-2',
+      children:
+        loading && !result
+          ? jsx(PostSkeletonList, {})
+          : !result
+            ? jsx(EmptyState, {
+                title:
+                  kindForEmpty === 'counts'
+                    ? 'Analyze Post Volume Trends'
+                    : 'Search X (Twitter)',
+                description:
+                  kindForEmpty === 'counts'
+                    ? 'Measure topic volume over time without burning post-fetch quota.'
+                    : 'Search recent discussions, historical archives, or paste any post link directly.',
+                children:
+                  kindForEmpty === 'search'
+                    ? jsx('div', {
+                        className: 'flex flex-col items-center gap-2 pt-1',
+                        children: jsxs('div', {
+                          className: 'flex flex-wrap justify-center gap-1.5',
+                          children: STARTER_QUERIES.map((starter) =>
+                            jsx(
+                              Button,
+                              {
+                                size: 'xs',
+                                variant: 'chip',
+                                onClick: () => onSelectStarter(starter),
+                                children: starter,
+                              },
+                              starter,
+                            ),
+                          ),
+                        }),
+                      })
+                    : null,
+              })
+            : resultKind === 'counts'
+              ? jsx(CountsView, { data: result, onSendToComposer })
+              : resultKind === 'post' && result.post
+                ? jsx(PostCard, {
+                    post: result.post,
+                    onOpenExternal,
+                    onSendToComposer,
+                  })
+                : Array.isArray(result.posts) && result.posts.length > 0
+                  ? jsxs('div', {
+                      className: 'flex min-w-0 flex-col gap-3 pb-4',
+                      children: [
+                        result.posts.map((post) =>
+                          jsx(
+                            PostCard,
+                            {
+                              post,
+                              onOpenExternal,
+                              onSendToComposer,
+                            },
+                            post.id,
+                          ),
+                        ),
+                        result.next_token
+                          ? jsx('div', {
+                              className: 'flex justify-center pt-1',
+                              children: jsx(Button, {
+                                variant: 'outline',
+                                loading,
+                                onClick: () => onLoadMore(result.next_token),
+                                children: 'Load More',
+                              }),
+                            })
+                          : null,
+                      ],
+                    })
+                  : jsx(EmptyState, {
+                      title: 'No posts found',
+                      description:
+                        'Try broadening your query or removing restrictive filters.',
+                    }),
+    }),
+  })
+}
+
+// ── components/status-bar-chip.js ───────────────────────────────────────────
+function StatusBarChip({ ctx, onToggle }) {
+  const [statusInfo, setStatusInfo] = useState({ configured: null, summary: null })
+  const isOpen = useValue($paneOpen)
+
+  useEffect(() => {
+    let active = true
+    const check = async () => {
+      try {
+        const res = await ctx.rest('/status')
+        if (!active) return
+        const configured = Boolean(res && res.configured)
+        const recent = res && res.rate_limits && res.rate_limits.search
+        const summary =
+          recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
+        setStatusInfo({ configured, summary })
+      } catch {
+        if (active) setStatusInfo({ configured: false, summary: null })
+      }
+    }
+    void check()
+    const off = ctx.onEvent('plugin.x-search.settings.changed', () => {
+      void check()
+    })
+    return () => {
+      active = false
+      off()
+    }
+  }, [ctx])
+
+  const actionHint = isOpen ? 'Click to hide sidebar' : 'Click to open sidebar'
+  const tipLabel =
+    statusInfo.configured === true
+      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''} · ${actionHint}`
+      : statusInfo.configured === false
+        ? `X Search · Add X_BEARER_TOKEN · ${actionHint}`
+        : `X Search · ${actionHint}`
+
+  return jsx(Tip, {
+    label: tipLabel,
+    children: jsxs('button', {
+      type: 'button',
+      className: isOpen
+        ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+        : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
+      onClick: () => {
+        haptic('tap')
+        onToggle(statusInfo.configured === false ? 'settings' : 'search')
+      },
+      children: [
+        jsx(StatusDot, {
+          tone:
+            statusInfo.configured === true
+              ? 'good'
+              : statusInfo.configured === false
+                ? 'warn'
+                : 'muted',
+        }),
+        jsx('span', { children: 'X' }),
+      ],
+    }),
+  })
+}
+
+// ── views/search-tab.js ───────────────────────────────────────────
+function SearchTab({ search, onOpenExternal, onSendToComposer }) {
+  const inputRef = useRef(null)
+  const activeFilterCount =
+    countActiveOperators(search.query) +
+    (search.searchScope === 'full_archive' ? 1 : 0) +
+    (search.datePreset !== 'any' ? 1 : 0)
+
+  return jsxs('div', {
+    className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden',
+    children: [
+      jsxs('form', {
+        className: 'flex min-w-0 shrink-0 flex-col gap-2',
+        onSubmit: (e) => {
+          e.preventDefault()
+          haptic('tap')
+          void search.executeQuery({ kind: 'search' })
+        },
+        children: [
+          jsxs('div', {
+            className: 'flex min-w-0 items-center gap-1.5',
+            children: [
+              jsx('div', {
+                className: 'min-w-0 flex-1',
+                children: jsx(SearchField, {
+                  variant: 'box',
+                  value: search.query,
+                  onChange: search.setQuery,
+                  onClear: () => search.setQuery(''),
+                  placeholder: 'Search X posts or paste a status link...',
+                  hints: SEARCH_HINTS,
+                  loading: search.loading,
+                  inputRef,
+                }),
+              }),
+              jsx(Button, {
+                type: 'submit',
+                size: 'sm',
+                loading: search.loading,
+                children: 'Go',
+              }),
+              jsx(Button, {
+                size: 'sm',
+                variant: search.showFilters ? 'secondary' : 'outline',
+                onClick: () => search.setShowFilters((v) => !v),
+                children: jsxs('span', {
+                  className: 'flex items-center gap-1',
+                  children: [
+                    jsx(Codicon, { name: 'filter', size: 12 }),
+                    activeFilterCount > 0
+                      ? jsx(Badge, {
+                          variant: 'muted',
+                          children: String(activeFilterCount),
+                        })
+                      : null,
+                  ],
+                }),
+              }),
+            ],
+          }),
+          search.showFilters
+            ? jsxs('div', {
+                className:
+                  'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-2.5',
+                children: [
+                  jsxs('div', {
+                    className: 'flex min-w-0 flex-wrap items-center gap-2',
+                    children: [
+                      jsx(SegmentedControl, {
+                        value: search.searchScope,
+                        onChange: search.setSearchScope,
+                        options: SEARCH_SCOPE_OPTIONS,
+                        sizing: 'content',
+                      }),
+                      jsx(SegmentedControl, {
+                        value: search.sortOrder,
+                        onChange: search.updateSortOrder,
+                        options: SORT_OPTIONS,
+                        sizing: 'content',
+                      }),
+                    ],
+                  }),
+                  jsxs('div', {
+                    className: 'flex min-w-0 flex-wrap items-center gap-1.5',
+                    children: [
+                      ...OPERATOR_CHIPS.map((chip) => {
+                        const active = hasQueryToken(search.query, chip.token)
+                        return jsx(
+                          Tip,
+                          {
+                            label: chip.hint,
+                            children: jsx(Button, {
+                              size: 'xs',
+                              variant: active ? 'secondary' : 'chip',
+                              onClick: () => {
+                                haptic('selection')
+                                search.setQuery((prev) =>
+                                  toggleQueryToken(prev, chip.token),
+                                )
+                              },
+                              children: chip.label,
+                            }),
+                          },
+                          chip.token,
+                        )
+                      }),
+                      jsx(Tip, {
+                        label: 'Filter by author (from:username)',
+                        children: jsx(Button, {
+                          size: 'xs',
+                          variant: 'chip',
+                          onClick: () => {
+                            haptic('selection')
+                            search.setQuery((prev) => {
+                              const trimmed = prev.trimEnd()
+                              return trimmed ? `${trimmed} from:` : 'from:'
+                            })
+                            if (inputRef.current) inputRef.current.focus()
+                          },
+                          children: 'From @user',
+                        }),
+                      }),
+                    ],
+                  }),
+                  search.searchScope === 'full_archive'
+                    ? jsxs('div', {
+                        className: 'flex min-w-0 flex-col gap-2',
+                        children: [
+                          jsx(DatePresetChips, {
+                            value: search.datePreset,
+                            onChange: search.setDatePreset,
+                          }),
+                          search.datePreset === 'custom'
+                            ? jsx(CustomDateRangeInputs, {
+                                startValue: search.customStart,
+                                onStartChange: search.setCustomStart,
+                                endValue: search.customEnd,
+                                onEndChange: search.setCustomEnd,
+                              })
+                            : null,
+                        ],
+                      })
+                    : null,
+                ],
+              })
+            : null,
+        ],
+      }),
+      search.recentQueries.length > 0
+        ? jsxs('div', {
+            className: 'flex min-w-0 shrink-0 flex-wrap items-center gap-1',
+            children: [
+              ...search.recentQueries.slice(0, 4).map((item) =>
+                jsx(
+                  Tip,
+                  {
+                    label: item,
+                    children: jsx(Button, {
+                      size: 'xs',
+                      variant: 'chip',
+                      className: 'truncate',
+                      style: { maxWidth: '140px' },
+                      onClick: () => {
+                        search.setQuery(item)
+                        void search.executeQuery({ kind: 'search', overrideQuery: item })
+                      },
+                      children: item,
+                    }),
+                  },
+                  item,
+                ),
+              ),
+              jsx(Button, {
+                size: 'xs',
+                variant: 'ghost',
+                onClick: search.clearRecentQueries,
+                children: 'Clear',
+              }),
+            ],
+          })
+        : null,
+      search.errorMsg
+        ? jsx('div', {
+            className: 'shrink-0',
+            children: jsx(ErrorState, {
+              title: 'Search error',
+              description: search.errorMsg,
+              children: jsx(Button, {
+                size: 'xs',
+                variant: 'ghost',
+                onClick: () => search.setErrorMsg(null),
+                children: 'Dismiss',
+              }),
+            }),
+          })
+        : null,
+      jsx(Separator, { className: 'shrink-0' }),
+      jsx(ResultsArea, {
+        kindForEmpty: 'search',
+        loading: search.loading,
+        result: search.result,
+        resultKind: search.resultKind,
+        onSelectStarter: (starter) => {
+          search.setQuery(starter)
+          void search.executeQuery({ kind: 'search', overrideQuery: starter })
+        },
+        onLoadMore: (nextToken) =>
+          void search.executeQuery({
+            kind: search.resultKind || 'search',
+            nextToken,
+            append: true,
+          }),
+        onOpenExternal,
+        onSendToComposer,
+      }),
+    ],
+  })
+}
+
+// ── views/trends-tab.js ───────────────────────────────────────────
+function TrendsTab({ search, onOpenExternal, onSendToComposer }) {
+  return jsxs('div', {
+    className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden',
+    children: [
+      jsxs('form', {
+        className: 'flex min-w-0 shrink-0 flex-col gap-2',
+        onSubmit: (e) => {
+          e.preventDefault()
+          haptic('tap')
+          void search.executeQuery({ kind: 'counts' })
+        },
+        children: [
+          jsxs('div', {
+            className: 'flex min-w-0 flex-wrap items-center gap-2',
+            children: [
+              jsx('div', {
+                className: 'min-w-0 flex-1',
+                children: jsx(SearchField, {
+                  variant: 'box',
+                  value: search.query,
+                  onChange: search.setQuery,
+                  onClear: () => search.setQuery(''),
+                  placeholder: 'Topic or query to count matching posts...',
+                  loading: search.loading,
+                }),
+              }),
+              jsx(Button, {
+                type: 'submit',
+                size: 'sm',
+                loading: search.loading,
+                children: 'Analyze',
+              }),
+            ],
+          }),
+          jsxs('div', {
+            className: 'flex min-w-0 flex-wrap items-center gap-2',
+            children: [
+              jsx(SegmentedControl, {
+                value: search.countsScope,
+                onChange: search.setCountsScope,
+                options: SEARCH_SCOPE_OPTIONS,
+                sizing: 'content',
+              }),
+              jsx(SegmentedControl, {
+                value: search.granularity,
+                onChange: search.setGranularity,
+                options: GRANULARITY_OPTIONS,
+                sizing: 'content',
+              }),
+            ],
+          }),
+          search.countsScope === 'full_archive'
+            ? jsx(DatePresetChips, {
+                value: search.countsDatePreset,
+                onChange: search.setCountsDatePreset,
+              })
+            : null,
+          search.countsScope === 'full_archive' && search.countsDatePreset === 'custom'
+            ? jsx(CustomDateRangeInputs, {
+                startValue: search.countsCustomStart,
+                onStartChange: search.setCountsCustomStart,
+                endValue: search.countsCustomEnd,
+                onEndChange: search.setCountsCustomEnd,
+              })
+            : null,
+        ],
+      }),
+      search.errorMsg
+        ? jsx('div', {
+            className: 'shrink-0',
+            children: jsx(ErrorState, {
+              title: 'Counts error',
+              description: search.errorMsg,
+              children: jsx(Button, {
+                size: 'xs',
+                variant: 'ghost',
+                onClick: () => search.setErrorMsg(null),
+                children: 'Dismiss',
+              }),
+            }),
+          })
+        : null,
+      jsx(Separator, { className: 'shrink-0' }),
+      jsx(ResultsArea, {
+        kindForEmpty: 'counts',
+        loading: search.loading,
+        result: search.result,
+        resultKind: search.resultKind,
+        onSelectStarter: () => {},
+        onLoadMore: () => {},
+        onOpenExternal,
+        onSendToComposer,
+      }),
+    ],
+  })
+}
+
+// ── views/settings-logs-tab.js ───────────────────────────────────────────
 function SettingsAndLogsTab({
   ctx,
   status,
@@ -1182,508 +2116,37 @@ function SettingsAndLogsTab({
   })
 }
 
-function XSearchWorkspace({ ctx, compact = true }) {
+// ── views/sidebar-workspace.js ───────────────────────────────────────────
+function XSearchWorkspace({ ctx }) {
   const activeTab = useValue($activeTab)
-  const setActiveTab = useCallback((nextTab) => {
-    $activeTab.set(nextTab)
-  }, [])
-  const [status, setStatus] = useState(null)
-  const [statusError, setStatusError] = useState(null)
-  const [refreshingLimits, setRefreshingLimits] = useState(false)
-  const [restartingGateway, setRestartingGateway] = useState(false)
+  const searchRef = useRef(null)
 
-  const [searchScope, setSearchScope] = useState('recent')
-  const [query, setQuery] = useState('')
-  const [postLookupInput, setPostLookupInput] = useState('')
-  const [sortOrder, setSortOrder] = useState('recency')
-  const [showFilters, setShowFilters] = useState(false)
-  const [datePreset, setDatePreset] = useState('any')
-  const [customStart, setCustomStart] = useState('')
-  const [customEnd, setCustomEnd] = useState('')
-
-  const [countsScope, setCountsScope] = useState('recent')
-  const [granularity, setGranularity] = useState('day')
-  const [countsDatePreset, setCountsDatePreset] = useState('any')
-  const [countsCustomStart, setCountsCustomStart] = useState('')
-  const [countsCustomEnd, setCountsCustomEnd] = useState('')
-
-  const [loading, setLoading] = useState(false)
-  const [result, setResult] = useState(null)
-  const [resultKind, setResultKind] = useState(null)
-  const [errorMsg, setErrorMsg] = useState(null)
-  const [recentQueries, setRecentQueries] = useState(() => {
-    const saved = ctx.storage.get(STORAGE_RECENT_KEY, [])
-    return Array.isArray(saved) ? saved : []
-  })
-
-  const inputRef = useRef(null)
-  const isMountedRef = useRef(true)
-  const searchSeqRef = useRef(0)
-  const statusSeqRef = useRef(0)
-  const userChangedSortRef = useRef(false)
-  const lastSearchRef = useRef(null)
-
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-    }
+  const handleDefaultSort = useCallback((defaultSort, opts) => {
+    if (searchRef.current) searchRef.current.syncDefaultSort(defaultSort, opts)
   }, [])
 
-  const loadStatus = useCallback(
-    async ({ resetSortOverride = false } = {}) => {
-      const seq = ++statusSeqRef.current
-      try {
-        const res = await ctx.rest('/status')
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(res)
-        setStatusError(null)
-        if (resetSortOverride) {
-          userChangedSortRef.current = false
-        }
-        if (
-          !userChangedSortRef.current &&
-          res &&
-          res.settings &&
-          res.settings.default_sort_order
-        ) {
-          setSortOrder(res.settings.default_sort_order)
-        }
-      } catch (err) {
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(null)
-        setStatusError(err instanceof Error ? err.message : String(err))
-      }
+  const xStatus = useXStatus(ctx, { onDefaultSort: handleDefaultSort })
+  const search = useXSearch(ctx, { onQueryComplete: xStatus.loadStatus })
+  searchRef.current = search
+
+  const handleTabChange = useCallback(
+    (nextTab) => {
+      $activeTab.set(nextTab)
+      search.resetResults()
     },
-    [ctx],
+    [search.resetResults],
   )
-
-  useEffect(() => {
-    void loadStatus()
-    const off = ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void loadStatus({ resetSortOverride: true })
-    })
-    return off
-  }, [ctx, loadStatus])
-
-  const refreshRateLimits = useCallback(async () => {
-    setRefreshingLimits(true)
-    try {
-      const res = await ctx.rest('/rate-limits')
-      if (!isMountedRef.current) return
-      if (res && res.ok && res.rate_limits) {
-        setStatus((prev) =>
-          prev ? { ...prev, rate_limits: res.rate_limits } : prev,
-        )
-      }
-    } catch (err) {
-      host.notifyError(err, 'Failed to refresh X API rate limits')
-    } finally {
-      if (isMountedRef.current) setRefreshingLimits(false)
-    }
-  }, [ctx])
-
-  const handleRestartGateway = useCallback(async () => {
-    haptic('tap')
-    setRestartingGateway(true)
-    try {
-      await host.restartGateway()
-      if (isMountedRef.current) {
-        await loadStatus()
-      }
-    } catch (err) {
-      host.notifyError(err, 'Failed to restart Hermes gateway')
-    } finally {
-      if (isMountedRef.current) setRestartingGateway(false)
-    }
-  }, [loadStatus])
-
-  const recordRecentQuery = useCallback(
-    (q) => {
-      const trimmed = q.trim()
-      if (!trimmed) return
-      setRecentQueries((prev) => {
-        const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(
-          0,
-          MAX_RECENT_QUERIES,
-        )
-        ctx.storage.set(STORAGE_RECENT_KEY, next)
-        return next
-      })
-    },
-    [ctx],
-  )
-
-  const clearRecentQueries = useCallback(() => {
-    haptic('tap')
-    setRecentQueries([])
-    ctx.storage.remove(STORAGE_RECENT_KEY)
-  }, [ctx])
-
-  const handleOpenExternal = useCallback(async (url) => {
-    if (!url) return
-    let parsed
-    try {
-      parsed = new URL(url)
-    } catch {
-      host.notifyError(new Error('Invalid URL'), 'Cannot open invalid URL')
-      return
-    }
-    if (
-      parsed.protocol !== 'https:' ||
-      !ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname.toLowerCase())
-    ) {
-      host.notifyError(
-        new Error('Blocked non-X URL'),
-        'Only https://x.com, twitter.com, or developer.x.com links can be opened.',
-      )
-      return
-    }
-    haptic('tap')
-    const ok = await ctx.os.openExternal(parsed.toString())
-    if (!ok) {
-      host.notifyError(new Error('openExternal returned false'), 'Failed to open URL')
-    }
-  }, [ctx])
-
-  const handleSendToComposer = useCallback(
-    async (text) => {
-      haptic('tap')
-      try {
-        const inserted = await host.composer.insertText(null, text, {
-          mode: 'block',
-        })
-        if (inserted) {
-          host.composer.focus(null)
-          return
-        }
-      } catch {
-        // Fall through to clipboard fallback when no composer is active.
-      }
-      await ctx.os.writeClipboard(text)
-      host.notify({
-        kind: 'info',
-        message: 'No active chat composer visible — copied to clipboard.',
-        action: {
-          label: 'New Chat',
-          onClick: () => host.newChat(),
-        },
-      })
-    },
-    [ctx],
-  )
-
-  const executeQuery = useCallback(
-    async ({ kind = 'search', overrideQuery, nextToken = null, append = false } = {}) => {
-      const snapshot = append && lastSearchRef.current ? lastSearchRef.current : null
-      const activeKind = snapshot ? snapshot.kind : kind
-      const rawInput = snapshot
-        ? snapshot.query
-        : overrideQuery != null
-          ? overrideQuery
-          : activeKind === 'post'
-            ? postLookupInput
-            : query
-      const activeQuery = rawInput.trim()
-
-      if (!activeQuery) {
-        setErrorMsg(
-          activeKind === 'post'
-            ? 'Paste an X / Twitter status link or numeric post ID.'
-            : 'Enter a search query first.',
-        )
-        return
-      }
-
-      const resolvedKind =
-        activeKind === 'search' && isDirectPostLookup(activeQuery) ? 'post' : activeKind
-
-      const activeScope = snapshot
-        ? snapshot.scope
-        : resolvedKind === 'counts'
-          ? countsScope
-          : searchScope
-      const activeSort = snapshot ? snapshot.sortOrder : sortOrder
-      const activeGranularity = snapshot ? snapshot.granularity : granularity
-      const dates = snapshot
-        ? { startTime: snapshot.startTime, endTime: snapshot.endTime }
-        : resolvedKind === 'counts'
-          ? resolveDateRange(countsDatePreset, countsCustomStart, countsCustomEnd)
-          : resolveDateRange(datePreset, customStart, customEnd)
-
-      const seq = ++searchSeqRef.current
-      if (!append) {
-        lastSearchRef.current = {
-          kind: resolvedKind,
-          query: activeQuery,
-          scope: activeScope,
-          sortOrder: activeSort,
-          granularity: activeGranularity,
-          startTime: dates.startTime,
-          endTime: dates.endTime,
-        }
-        if (resolvedKind === 'search') {
-          recordRecentQuery(activeQuery)
-        }
-      }
-
-      setLoading(true)
-      setErrorMsg(null)
-
-      try {
-        let data
-        if (resolvedKind === 'post') {
-          data = await ctx.rest('/post', {
-            method: 'POST',
-            body: { post_id_or_url: activeQuery },
-          })
-        } else if (resolvedKind === 'counts') {
-          data = await ctx.rest('/counts', {
-            method: 'POST',
-            body: {
-              query: activeQuery,
-              granularity: activeGranularity,
-              start_time: activeScope === 'full_archive' ? dates.startTime : null,
-              end_time: activeScope === 'full_archive' ? dates.endTime : null,
-              full_archive: activeScope === 'full_archive',
-            },
-          })
-        } else {
-          data = await ctx.rest('/search', {
-            method: 'POST',
-            body: {
-              mode: activeScope,
-              query: activeQuery,
-              sort_order: activeSort,
-              next_token: nextToken,
-              start_time: activeScope === 'full_archive' ? dates.startTime : null,
-              end_time: activeScope === 'full_archive' ? dates.endTime : null,
-            },
-          })
-        }
-
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
-
-        if (!data || data.ok === false) {
-          const hint = data && data.hint ? ` ${data.hint}` : ''
-          setErrorMsg(`${(data && data.error) || 'Request failed.'}${hint}`)
-          if (!append) {
-            setResult(null)
-            setResultKind(null)
-          }
-          return
-        }
-
-        setResultKind(resolvedKind)
-        if (append && Array.isArray(data.posts)) {
-          setResult((prev) => {
-            const prevPosts = prev && Array.isArray(prev.posts) ? prev.posts : []
-            const seen = new Set(prevPosts.map((p) => p.id))
-            const merged = [...prevPosts]
-            for (const p of data.posts) {
-              if (!seen.has(p.id)) {
-                seen.add(p.id)
-                merged.push(p)
-              }
-              if (merged.length >= MAX_ACCUMULATED_POSTS) break
-            }
-            return {
-              ...data,
-              posts: merged,
-              result_count: merged.length,
-              next_token:
-                merged.length >= MAX_ACCUMULATED_POSTS ? null : data.next_token,
-            }
-          })
-        } else {
-          setResult(data)
-        }
-        void loadStatus()
-      } catch (err) {
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
-        setErrorMsg(err instanceof Error ? err.message : String(err))
-      } finally {
-        if (isMountedRef.current && seq === searchSeqRef.current) {
-          setLoading(false)
-        }
-      }
-    },
-    [
-      countsCustomEnd,
-      countsCustomStart,
-      countsDatePreset,
-      countsScope,
-      ctx,
-      customEnd,
-      customStart,
-      datePreset,
-      granularity,
-      loadStatus,
-      postLookupInput,
-      query,
-      recordRecentQuery,
-      searchScope,
-      sortOrder,
-    ],
-  )
-
-  const handleTabChange = useCallback((nextTab) => {
-    searchSeqRef.current += 1
-    lastSearchRef.current = null
-    setActiveTab(nextTab)
-    setLoading(false)
-    setResult(null)
-    setResultKind(null)
-    setErrorMsg(null)
-  }, [])
-
-  const openAgentSettings = useCallback(() => {
-    haptic('tap')
-    host.navigate(AGENT_SETTINGS_PATH || pluginSettingsHref())
-  }, [])
-
-  const openPluginsPage = useCallback(() => {
-    haptic('tap')
-    if (typeof ctx.runAction === 'function') {
-      void ctx.runAction('nav.capabilities')
-    } else {
-      host.navigate('/capabilities')
-    }
-  }, [ctx])
 
   const activeEndpoint =
-    activeTab === 'post'
-      ? 'tweets'
-      : activeTab === 'counts'
-        ? 'counts'
-        : searchScope === 'full_archive'
-          ? 'search_all'
-          : 'search'
+    activeTab === 'counts'
+      ? 'counts'
+      : search.searchScope === 'full_archive'
+        ? 'search_all'
+        : 'search'
 
-  const activeFilterCount =
-    countActiveOperators(query) +
-    (searchScope === 'full_archive' ? 1 : 0) +
-    (datePreset !== 'any' ? 1 : 0)
-
-  const rateLimitButton = jsx(RateLimitPopover, {
-    rateLimits: status ? status.rate_limits : null,
-    activeEndpoint,
-    refreshing: refreshingLimits,
-    onRefresh: () => void refreshRateLimits(),
-  })
-
-  const placeholder =
-    activeTab === 'search'
-      ? 'Search X posts or paste a status link...'
-      : 'Search X posts...'
-
-  const renderResultsArea = (kindForEmpty) =>
-    jsx(ScrollArea, {
-      className: 'min-h-0 w-full flex-1',
-      children: jsx('div', {
-        className: 'min-w-0 w-full pr-2',
-        children:
-          loading && !result
-            ? jsx(PostSkeletonList, {})
-            : !result
-              ? jsx(EmptyState, {
-                  title:
-                    kindForEmpty === 'post'
-                      ? 'Inspect Any X Post'
-                      : kindForEmpty === 'counts'
-                        ? 'Analyze Post Volume Trends'
-                        : 'Search X (Twitter)',
-                  description:
-                    kindForEmpty === 'post'
-                      ? 'Paste an x.com or twitter.com status URL or numeric post ID above.'
-                      : kindForEmpty === 'counts'
-                        ? 'Measure topic volume over time without burning post-fetch quota.'
-                        : 'Search recent discussions, historical archives, or paste any post link directly.',
-                  children:
-                    kindForEmpty === 'search'
-                      ? jsxs('div', {
-                          className: 'flex flex-col items-center gap-2 pt-1',
-                          children: [
-                            jsxs('div', {
-                              className: 'flex flex-wrap justify-center gap-1.5',
-                              children: STARTER_QUERIES.map((starter) =>
-                                jsx(
-                                  Button,
-                                  {
-                                    size: 'xs',
-                                    variant: 'chip',
-                                    onClick: () => {
-                                      setQuery(starter)
-                                      void executeQuery({
-                                        kind: 'search',
-                                        overrideQuery: starter,
-                                      })
-                                    },
-                                    children: starter,
-                                  },
-                                  starter,
-                                ),
-                              ),
-                            }),
-                          ],
-                        })
-                      : null,
-                })
-              : resultKind === 'counts'
-                ? jsx(CountsView, {
-                    data: result,
-                    onSendToComposer: handleSendToComposer,
-                  })
-                : resultKind === 'post' && result.post
-                  ? jsx(PostCard, {
-                      post: result.post,
-                      compact,
-                      onOpenExternal: handleOpenExternal,
-                      onSendToComposer: handleSendToComposer,
-                    })
-                  : Array.isArray(result.posts) && result.posts.length > 0
-                    ? jsxs('div', {
-                        className: 'flex min-w-0 flex-col gap-3 pb-4',
-                        children: [
-                          result.posts.map((post) =>
-                            jsx(
-                              PostCard,
-                              {
-                                post,
-                                compact,
-                                onOpenExternal: handleOpenExternal,
-                                onSendToComposer: handleSendToComposer,
-                              },
-                              post.id,
-                            ),
-                          ),
-                          result.next_token
-                            ? jsx('div', {
-                                className: 'flex justify-center pt-1',
-                                children: jsx(Button, {
-                                  variant: 'outline',
-                                  loading,
-                                  onClick: () =>
-                                    void executeQuery({
-                                      kind: resultKind || 'search',
-                                      nextToken: result.next_token,
-                                      append: true,
-                                    }),
-                                  children: 'Load More',
-                                }),
-                              })
-                            : null,
-                        ],
-                      })
-                    : jsx(EmptyState, {
-                        title: 'No posts found',
-                        description:
-                          'Try broadening your query or removing restrictive filters.',
-                      }),
-      }),
-    })
-
-  const showOnboardingOnly = Boolean(status && !status.configured && activeTab !== 'settings')
+  const showOnboardingOnly = Boolean(
+    xStatus.status && !xStatus.status.configured && activeTab !== 'settings',
+  )
 
   return jsxs('div', {
     className: 'flex h-full min-h-0 w-full min-w-0 flex-col gap-2.5 overflow-hidden p-3',
@@ -1698,7 +2161,7 @@ function XSearchWorkspace({ ctx, compact = true }) {
                 className: 'flex min-w-0 items-center gap-2',
                 children: [
                   jsx(StatusDot, {
-                    tone: status && status.configured ? 'good' : 'warn',
+                    tone: xStatus.status && xStatus.status.configured ? 'good' : 'warn',
                   }),
                   jsx('span', {
                     className: 'truncate text-sm font-semibold',
@@ -1708,7 +2171,12 @@ function XSearchWorkspace({ ctx, compact = true }) {
               }),
               jsx('div', {
                 className: 'flex shrink-0 items-center gap-1',
-                children: rateLimitButton,
+                children: jsx(RateLimitPopover, {
+                  rateLimits: xStatus.status ? xStatus.status.rate_limits : null,
+                  activeEndpoint,
+                  refreshing: xStatus.refreshingLimits,
+                  onRefresh: () => void xStatus.refreshRateLimits(),
+                }),
               }),
             ],
           }),
@@ -1720,7 +2188,7 @@ function XSearchWorkspace({ ctx, compact = true }) {
           }),
         ],
       }),
-      statusError
+      xStatus.statusError
         ? jsx(ScrollArea, {
             className: 'min-h-0 w-full flex-1',
             children: jsx('div', {
@@ -1734,21 +2202,21 @@ function XSearchWorkspace({ ctx, compact = true }) {
                   children: [
                     jsx(Button, {
                       size: 'sm',
-                      loading: restartingGateway,
-                      onClick: () => void handleRestartGateway(),
+                      loading: xStatus.restartingGateway,
+                      onClick: () => void xStatus.restartGateway(),
                       children: 'Restart Gateway',
                     }),
                     jsx(Button, {
                       size: 'sm',
                       variant: 'outline',
-                      disabled: restartingGateway,
-                      onClick: () => void loadStatus(),
+                      disabled: xStatus.restartingGateway,
+                      onClick: () => void xStatus.loadStatus(),
                       children: 'Retry',
                     }),
                     jsx(Button, {
                       size: 'sm',
                       variant: 'ghost',
-                      onClick: openPluginsPage,
+                      onClick: xStatus.openPluginsPage,
                       children: 'Open Plugins',
                     }),
                   ],
@@ -1757,444 +2225,61 @@ function XSearchWorkspace({ ctx, compact = true }) {
             }),
           })
         : showOnboardingOnly
-        ? jsx(ScrollArea, {
-            className: 'min-h-0 w-full flex-1',
-            children: jsx('div', {
-              className: 'min-w-0 w-full pr-2',
-              children: jsx(CredentialsCard, {
-                ctx,
-                status,
-                compact: true,
-                onSaved: () => loadStatus(),
-                onOpenExternal: handleOpenExternal,
-                onOpenGlobalSettings: openAgentSettings,
-              }),
-            }),
-          })
-        : activeTab === 'settings'
           ? jsx(ScrollArea, {
               className: 'min-h-0 w-full flex-1',
               children: jsx('div', {
                 className: 'min-w-0 w-full pr-2',
-                children: jsx(SettingsAndLogsTab, {
+                children: jsx(CredentialsCard, {
                   ctx,
-                  status,
-                  onReloadStatus: () => loadStatus({ resetSortOverride: true }),
-                  onOpenExternal: handleOpenExternal,
-                  onOpenGlobalSettings: openAgentSettings,
-                  onRefreshLimits: () => void refreshRateLimits(),
-                  refreshingLimits,
+                  status: xStatus.status,
+                  compact: true,
+                  onSaved: () => xStatus.loadStatus(),
+                  onOpenExternal: xStatus.openExternal,
+                  onOpenGlobalSettings: xStatus.openAgentSettings,
                 }),
               }),
             })
-          : activeTab === 'counts'
-            ? jsxs('div', {
-                  className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden',
-                  children: [
-                    jsxs('form', {
-                      className: 'flex min-w-0 shrink-0 flex-col gap-2',
-                      onSubmit: (e) => {
-                        e.preventDefault()
-                        haptic('tap')
-                        void executeQuery({ kind: 'counts' })
-                      },
-                      children: [
-                        jsxs('div', {
-                          className: 'flex min-w-0 flex-wrap items-center gap-2',
-                          children: [
-                            jsx('div', {
-                              className: 'min-w-0 flex-1',
-                              children: jsx(SearchField, {
-                                variant: 'box',
-                                value: query,
-                                onChange: setQuery,
-                                onClear: () => setQuery(''),
-                                placeholder: 'Topic or query to count matching posts...',
-                                loading,
-                              }),
-                            }),
-                            jsx(Button, {
-                              type: 'submit',
-                              loading,
-                              children: 'Analyze',
-                            }),
-                          ],
-                        }),
-                        jsxs('div', {
-                          className: 'flex min-w-0 flex-wrap items-center gap-2',
-                          children: [
-                            jsx(SegmentedControl, {
-                              value: countsScope,
-                              onChange: setCountsScope,
-                              options: SEARCH_SCOPE_OPTIONS,
-                              sizing: 'content',
-                            }),
-                            jsx(SegmentedControl, {
-                              value: granularity,
-                              onChange: setGranularity,
-                              options: GRANULARITY_OPTIONS,
-                              sizing: 'content',
-                            }),
-                          ],
-                        }),
-                        countsScope === 'full_archive'
-                          ? jsx(DatePresetChips, {
-                              value: countsDatePreset,
-                              onChange: setCountsDatePreset,
-                            })
-                          : null,
-                        countsScope === 'full_archive' && countsDatePreset === 'custom'
-                          ? jsxs('div', {
-                              className: 'flex min-w-0 flex-wrap items-center gap-2',
-                              children: [
-                                jsx('div', {
-                                  className: 'min-w-0 flex-1',
-                                  style: { minWidth: '140px' },
-                                  children: jsx(Input, {
-                                    type: 'date',
-                                    value: countsCustomStart,
-                                    onChange: (e) => setCountsCustomStart(e.target.value),
-                                    className: 'w-full',
-                                  }),
-                                }),
-                                jsx('div', {
-                                  className: 'min-w-0 flex-1',
-                                  style: { minWidth: '140px' },
-                                  children: jsx(Input, {
-                                    type: 'date',
-                                    value: countsCustomEnd,
-                                    onChange: (e) => setCountsCustomEnd(e.target.value),
-                                    className: 'w-full',
-                                  }),
-                                }),
-                              ],
-                            })
-                          : null,
-                      ],
-                    }),
-                    errorMsg
-                      ? jsx('div', {
-                          className: 'shrink-0',
-                          children: jsx(ErrorState, {
-                            title: 'Volume query error',
-                            description: errorMsg,
-                            children: jsx(Button, {
-                              size: 'xs',
-                              variant: 'ghost',
-                              onClick: () => setErrorMsg(null),
-                              children: 'Dismiss',
-                            }),
-                          }),
-                        })
-                      : null,
-                    jsx(Separator, { className: 'shrink-0' }),
-                    renderResultsArea('counts'),
-                  ],
+          : activeTab === 'settings'
+            ? jsx(ScrollArea, {
+                className: 'min-h-0 w-full flex-1',
+                children: jsx('div', {
+                  className: 'min-w-0 w-full pr-2',
+                  children: jsx(SettingsAndLogsTab, {
+                    ctx,
+                    status: xStatus.status,
+                    onReloadStatus: () =>
+                      xStatus.loadStatus({ resetSortOverride: true }),
+                    onOpenExternal: xStatus.openExternal,
+                    onOpenGlobalSettings: xStatus.openAgentSettings,
+                    onRefreshLimits: () => void xStatus.refreshRateLimits(),
+                    refreshingLimits: xStatus.refreshingLimits,
+                  }),
+                }),
+              })
+            : activeTab === 'counts'
+              ? jsx(TrendsTab, {
+                  search,
+                  onOpenExternal: xStatus.openExternal,
+                  onSendToComposer: xStatus.sendToComposer,
                 })
-              : jsxs('div', {
-                  className: 'flex min-h-0 min-w-0 flex-1 flex-col gap-2.5 overflow-hidden',
-                  children: [
-                    jsxs('form', {
-                      className: 'flex min-w-0 shrink-0 flex-col gap-2',
-                      onSubmit: (e) => {
-                        e.preventDefault()
-                        haptic('tap')
-                        void executeQuery({ kind: 'search' })
-                      },
-                      children: [
-                        jsxs('div', {
-                          className: 'flex min-w-0 flex-wrap items-center gap-2',
-                          children: [
-                            jsx('div', {
-                              className: 'min-w-0 flex-1',
-                              children: jsx(SearchField, {
-                                variant: 'box',
-                                value: query,
-                                onChange: setQuery,
-                                onClear: () => setQuery(''),
-                                placeholder,
-                                hints: SEARCH_HINTS,
-                                loading,
-                                inputRef,
-                              }),
-                            }),
-                            jsx(Button, {
-                              type: 'submit',
-                              size: 'sm',
-                              loading,
-                              children: 'Go',
-                            }),
-                            jsx(Button, {
-                              size: 'sm',
-                              variant: showFilters ? 'secondary' : 'outline',
-                              onClick: () => setShowFilters((v) => !v),
-                              children: jsxs('span', {
-                                className: 'flex items-center gap-1',
-                                children: [
-                                  jsx(Codicon, { name: 'filter', size: 12 }),
-                                  activeFilterCount > 0
-                                    ? jsx(Badge, {
-                                        variant: 'muted',
-                                        children: String(activeFilterCount),
-                                      })
-                                    : null,
-                                ],
-                              }),
-                            }),
-                          ],
-                        }),
-                        showFilters
-                          ? jsxs('div', {
-                              className:
-                                'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-2.5',
-                              children: [
-                                jsxs('div', {
-                                  className: 'flex min-w-0 flex-wrap items-center gap-2',
-                                  children: [
-                                    jsx(SegmentedControl, {
-                                      value: searchScope,
-                                      onChange: setSearchScope,
-                                      options: SEARCH_SCOPE_OPTIONS,
-                                      sizing: 'content',
-                                    }),
-                                    jsx(SegmentedControl, {
-                                      value: sortOrder,
-                                      onChange: (nextSort) => {
-                                        userChangedSortRef.current = true
-                                        setSortOrder(nextSort)
-                                      },
-                                      options: SORT_OPTIONS,
-                                      sizing: 'content',
-                                    }),
-                                  ],
-                                }),
-                                jsxs('div', {
-                                  className: 'flex min-w-0 flex-wrap items-center gap-1.5',
-                                  children: [
-                                    ...OPERATOR_CHIPS.map((chip) => {
-                                      const active = hasQueryToken(query, chip.token)
-                                      return jsx(
-                                        Tip,
-                                        {
-                                          label: chip.hint,
-                                          children: jsx(Button, {
-                                            size: 'xs',
-                                            variant: active ? 'secondary' : 'chip',
-                                            onClick: () => {
-                                              haptic('selection')
-                                              setQuery((prev) =>
-                                                toggleQueryToken(prev, chip.token),
-                                              )
-                                            },
-                                            children: chip.label,
-                                          }),
-                                        },
-                                        chip.token,
-                                      )
-                                    }),
-                                    jsx(Tip, {
-                                      label: 'Filter by author (from:username)',
-                                      children: jsx(Button, {
-                                        size: 'xs',
-                                        variant: 'chip',
-                                        onClick: () => {
-                                          haptic('selection')
-                                          setQuery((prev) => {
-                                            const trimmed = prev.trimEnd()
-                                            return trimmed ? `${trimmed} from:` : 'from:'
-                                          })
-                                          if (inputRef.current) inputRef.current.focus()
-                                        },
-                                        children: 'From @user',
-                                      }),
-                                    }),
-                                  ],
-                                }),
-                                searchScope === 'full_archive'
-                                  ? jsxs('div', {
-                                      className: 'flex min-w-0 flex-col gap-2',
-                                      children: [
-                                        jsx(DatePresetChips, {
-                                          value: datePreset,
-                                          onChange: setDatePreset,
-                                        }),
-                                        datePreset === 'custom'
-                                          ? jsxs('div', {
-                                              className:
-                                                'flex min-w-0 flex-wrap items-center gap-2',
-                                              children: [
-                                                jsx('div', {
-                                                  className: 'min-w-0 flex-1',
-                                                  style: { minWidth: '140px' },
-                                                  children: jsx(Input, {
-                                                    type: 'date',
-                                                    value: customStart,
-                                                    onChange: (e) =>
-                                                      setCustomStart(e.target.value),
-                                                    className: 'w-full',
-                                                  }),
-                                                }),
-                                                jsx('div', {
-                                                  className: 'min-w-0 flex-1',
-                                                  style: { minWidth: '140px' },
-                                                  children: jsx(Input, {
-                                                    type: 'date',
-                                                    value: customEnd,
-                                                    onChange: (e) =>
-                                                      setCustomEnd(e.target.value),
-                                                    className: 'w-full',
-                                                  }),
-                                                }),
-                                              ],
-                                            })
-                                          : null,
-                                      ],
-                                    })
-                                  : null,
-                              ],
-                            })
-                          : null,
-                      ],
-                    }),
-                    recentQueries.length > 0
-                      ? jsxs('div', {
-                          className: 'flex min-w-0 shrink-0 flex-wrap items-center gap-1',
-                          children: [
-                            ...recentQueries.slice(0, 4).map((item) =>
-                              jsx(
-                                Tip,
-                                {
-                                  label: item,
-                                  children: jsx(Button, {
-                                    size: 'xs',
-                                    variant: 'chip',
-                                    className: 'truncate',
-                                    style: { maxWidth: '140px' },
-                                    onClick: () => {
-                                      setQuery(item)
-                                      void executeQuery({
-                                        kind: 'search',
-                                        overrideQuery: item,
-                                      })
-                                    },
-                                    children: item,
-                                  }),
-                                },
-                                item,
-                              ),
-                            ),
-                            jsx(Button, {
-                              size: 'micro',
-                              variant: 'text',
-                              onClick: clearRecentQueries,
-                              children: 'Clear',
-                            }),
-                          ],
-                        })
-                      : null,
-                    errorMsg
-                      ? jsx('div', {
-                          className: 'shrink-0',
-                          children: jsx(ErrorState, {
-                            title: 'Search error',
-                            description: errorMsg,
-                            children: jsxs('div', {
-                              className: 'flex flex-wrap items-center gap-2',
-                              children: [
-                                jsx(Button, {
-                                  size: 'xs',
-                                  variant: 'outline',
-                                  onClick: () => void executeQuery({ kind: 'search' }),
-                                  children: 'Retry',
-                                }),
-                                jsx(Button, {
-                                  size: 'xs',
-                                  variant: 'ghost',
-                                  onClick: () => setErrorMsg(null),
-                                  children: 'Dismiss',
-                                }),
-                              ],
-                            }),
-                          }),
-                        })
-                      : null,
-                    jsx(Separator, { className: 'shrink-0' }),
-                    renderResultsArea('search'),
-                  ],
+              : jsx(SearchTab, {
+                  search,
+                  onOpenExternal: xStatus.openExternal,
+                  onSendToComposer: xStatus.sendToComposer,
                 }),
     ],
   })
 }
 
-function StatusBarChip({ ctx }) {
-  const [statusInfo, setStatusInfo] = useState({ configured: null, summary: null })
-  const isOpen = useValue($paneOpen)
-
-  useEffect(() => {
-    let active = true
-    const check = async () => {
-      try {
-        const res = await ctx.rest('/status')
-        if (!active) return
-        const configured = Boolean(res && res.configured)
-        const recent = res && res.rate_limits && res.rate_limits.search
-        const summary =
-          recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
-        setStatusInfo({ configured, summary })
-      } catch {
-        if (active) setStatusInfo({ configured: false, summary: null })
-      }
-    }
-    void check()
-    const off = ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void check()
-    })
-    return () => {
-      active = false
-      off()
-    }
-  }, [ctx])
-
-  const actionHint = isOpen ? 'Click to hide sidebar' : 'Click to open sidebar'
-  const tipLabel =
-    statusInfo.configured === true
-      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''} · ${actionHint}`
-      : statusInfo.configured === false
-        ? `X Search · Add X_BEARER_TOKEN · ${actionHint}`
-        : `X Search · ${actionHint}`
-
-  return jsx(Tip, {
-    label: tipLabel,
-    children: jsxs('button', {
-      type: 'button',
-      className: isOpen
-        ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
-        : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
-      onClick: () => {
-        haptic('tap')
-        toggleSidebarPane(ctx, statusInfo.configured === false ? 'settings' : 'search')
-      },
-      children: [
-        jsx(StatusDot, {
-          tone:
-            statusInfo.configured === true
-              ? 'good'
-              : statusInfo.configured === false
-                ? 'warn'
-                : 'muted',
-        }),
-        jsx('span', { children: 'X' }),
-      ],
-    }),
-  })
-}
-
+// ── plugin.js ───────────────────────────────────────────
 export default {
   id: PLUGIN_ID,
   name: 'X Search',
   defaultEnabled: false,
   register(ctx) {
-    disposingPlugin = false
+    resetDisposingState()
+    const renderPane = () => jsx(XSearchWorkspace, { ctx })
+
     const contributions = [
       {
         id: 'open',
@@ -2203,7 +2288,7 @@ export default {
           id: 'x-search.open',
           label: 'Open X Search',
           keywords: ['x', 'twitter', 'search', 'posts', 'archive'],
-          run: () => openSidebarPane(ctx, 'search'),
+          run: () => openSidebarPane(ctx, renderPane, 'search'),
         },
       },
       {
@@ -2213,7 +2298,7 @@ export default {
           id: 'x-search.settings',
           label: 'X Search: Credentials & Logs',
           keywords: ['x', 'twitter', 'token', 'credentials', 'logs', 'settings'],
-          run: () => openSidebarPane(ctx, 'settings'),
+          run: () => openSidebarPane(ctx, renderPane, 'settings'),
         },
       },
       {
@@ -2224,14 +2309,18 @@ export default {
           label: 'Toggle X Search Sidebar',
           category: 'X Search',
           defaults: ['mod+shift+x'],
-          run: () => toggleSidebarPane(ctx, 'search'),
+          run: () => toggleSidebarPane(ctx, renderPane, 'search'),
         },
       },
       {
         id: 'chip',
         area: STATUSBAR_AREAS.right,
         order: 125,
-        render: () => jsx(StatusBarChip, { ctx }),
+        render: () =>
+          jsx(StatusBarChip, {
+            ctx,
+            onToggle: (tab) => toggleSidebarPane(ctx, renderPane, tab),
+          }),
       },
     ]
 
@@ -2241,21 +2330,14 @@ export default {
         area: PANES_AREA,
         title: 'X Search',
         data: { placement: 'right', width: '360px' },
-        render: () => jsx(XSearchWorkspace, { ctx, compact: true }),
+        render: renderPane,
       })
     }
 
     ctx.registerMany(contributions)
 
     if (typeof ctx.onDispose === 'function') {
-      ctx.onDispose(() => {
-        disposingPlugin = true
-        try {
-          closeSidebarPane(ctx, { persist: false })
-        } finally {
-          disposingPlugin = false
-        }
-      })
+      ctx.onDispose(() => disposeSidebarPane(ctx))
     }
 
     if (
@@ -2263,7 +2345,7 @@ export default {
       ctx.storage &&
       ctx.storage.get(STORAGE_PANE_OPEN_KEY, true)
     ) {
-      openSidebarPane(ctx, 'search')
+      openSidebarPane(ctx, renderPane, 'search')
     }
   },
 }

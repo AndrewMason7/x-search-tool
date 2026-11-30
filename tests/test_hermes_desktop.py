@@ -330,6 +330,41 @@ def test_desktop_plugin_js_sdk_compliance() -> None:
         assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
 
 
+def test_desktop_plugin_bundle_in_sync_with_src() -> None:
+    """Verify desktop-src/ modules are modular, valid ESM, and synced to desktop/plugin.js."""
+    src_root = REPO_ROOT / "desktop-src"
+    build_script = REPO_ROOT / "scripts" / "build_desktop_plugin.mjs"
+    assert src_root.is_dir()
+    assert build_script.is_file()
+
+    src_files = sorted(src_root.rglob("*.js"))
+    assert len(src_files) >= 10
+    for src_file in src_files:
+        line_count = len(src_file.read_text(encoding="utf-8").splitlines())
+        assert line_count <= 360, (
+            f"{src_file.relative_to(REPO_ROOT)} exceeds 360 lines ({line_count})"
+        )
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        for src_file in src_files:
+            syntax = subprocess.run(
+                [node_bin, "--check", str(src_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert syntax.returncode == 0, f"node --check failed for {src_file}: {syntax.stderr}"
+
+        sync = subprocess.run(
+            [node_bin, str(build_script), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sync.returncode == 0, f"desktop/plugin.js out of sync: {sync.stderr}{sync.stdout}"
+
+
 @pytest.mark.parametrize(
     "bad_cfg",
     [

@@ -1,0 +1,86 @@
+import { atom, host } from '@hermes/plugin-sdk'
+import {
+  PANE_ID,
+  PLUGIN_ID,
+  STORAGE_PANE_OPEN_KEY,
+  WORKSPACE_PANE_ID,
+} from './config.js'
+
+export const $activeTab = atom('search')
+export const $paneOpen = atom(false)
+
+let activePaneCloser = null
+let disposingPlugin = false
+
+export function resetDisposingState() {
+  disposingPlugin = false
+}
+
+export function closeSidebarPane(ctx, { persist = true } = {}) {
+  const closer = activePaneCloser
+  activePaneCloser = null
+  $paneOpen.set(false)
+  if (persist && ctx && ctx.storage) {
+    ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+  }
+  if (typeof closer === 'function') {
+    closer()
+  }
+}
+
+export function disposeSidebarPane(ctx) {
+  disposingPlugin = true
+  try {
+    closeSidebarPane(ctx, { persist: false })
+  } finally {
+    disposingPlugin = false
+  }
+}
+
+export function openSidebarPane(ctx, renderPane, tab = 'search') {
+  $activeTab.set(tab)
+  if (typeof host.openWorkspace === 'function') {
+    if (activePaneCloser) {
+      $paneOpen.set(true)
+      if (typeof host.revealPane === 'function') {
+        host.revealPane(WORKSPACE_PANE_ID)
+      }
+      return
+    }
+    const close = host.openWorkspace(PLUGIN_ID, {
+      title: 'X Search',
+      dock: { pane: 'workspace', pos: 'right' },
+      minWidth: '22rem',
+      render: renderPane,
+      onClose: () => {
+        activePaneCloser = null
+        $paneOpen.set(false)
+        if (!disposingPlugin && ctx && ctx.storage) {
+          ctx.storage.set(STORAGE_PANE_OPEN_KEY, false)
+        }
+      },
+    })
+    activePaneCloser = close
+    $paneOpen.set(true)
+    if (ctx && ctx.storage) {
+      ctx.storage.set(STORAGE_PANE_OPEN_KEY, true)
+    }
+    return
+  }
+  if (typeof host.undismissPane === 'function') {
+    host.undismissPane(PANE_ID)
+  }
+  if (typeof host.revealPane === 'function') {
+    host.revealPane(PANE_ID)
+  } else if (ctx && typeof ctx.runAction === 'function') {
+    void ctx.runAction('view.toggleRightSidebar')
+  }
+}
+
+export function toggleSidebarPane(ctx, renderPane, tab = 'search') {
+  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
+    closeSidebarPane(ctx, { persist: true })
+    return
+  }
+  openSidebarPane(ctx, renderPane, tab)
+}
