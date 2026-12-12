@@ -875,4 +875,5 @@ def run_http_server(
         access_log=access_log,
         proxy_headers=True,
         forwarded_allow_ips="*",
+        timeout_keep_alive=95,
     )
