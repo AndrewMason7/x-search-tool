@@ -297,7 +297,7 @@ function openSidebarPane(ctx, renderPane, tab = 'search') {
     const close = host.openWorkspace(PLUGIN_ID, {
       title: 'X Search',
       surface: 'tool-panel',
-      tabLead: jsx(Codicon, { name: 'search', size: 13 }),
+      tabLead: () => jsx(Codicon, { name: 'search', size: '0.8125rem' }),
       minWidth: '22rem',
       render: renderPane,
       onClose: () => {

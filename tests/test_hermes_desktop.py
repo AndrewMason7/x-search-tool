@@ -293,6 +293,7 @@ def test_desktop_plugin_js_sdk_compliance() -> None:
     assert "KEYBINDS_AREA" in source
     assert "TITLEBAR_AREAS" in source
     assert "surface: 'tool-panel'" in source
+    assert "tabLead: () =>" in source
     assert "registerSettingsPage" in source
     assert "useQuery" in source
     assert "useQueryClient" in source
