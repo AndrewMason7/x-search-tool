@@ -76,6 +76,58 @@ Once installed, the `x-search` skill and MCP server are automatically active for
 
 ---
 
+## Native Hermes Agent Plugin
+
+`x-search-tool` also ships as a native [Hermes Agent](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins) plugin (`plugin.yaml` + `__init__.py`) exposing all 5 tools directly to Hermes without running a separate MCP subprocess, along with the bundled `x-search:x-search` skill.
+
+### Install & Enable
+
+```bash
+# Install from GitHub or a local checkout
+hermes plugins install AndrewMason7/x-search-tool
+
+# Enable the plugin
+hermes plugins enable x-search
+
+# Configure X_BEARER_TOKEN and optional defaults (default_max_results, default_sort_order)
+hermes plugins config x-search
+```
+
+### Chat Slash Command & CLI
+
+Once enabled, you can also interact with the plugin directly from Hermes:
+- **Slash command:** `/x-search <query>` in Hermes chat to run quick searches without leaving the conversation.
+- **CLI command:** `hermes x-search` from the terminal for direct plugin queries and diagnostics.
+
+### Validate Locally (Plugin Doctor & Catalog Gate)
+
+```bash
+# Run Hermes runtime discovery, manifest, and registration checks
+hermes plugins doctor . --ci
+
+# Run Hermes catalog admission checks
+hermes plugins validate . --json
+```
+
+### Hermes Desktop App (Unified Package)
+
+This repo also includes a native [Hermes Desktop Plugin SDK](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk) surface (`desktop/plugin.js` + `dashboard/plugin_api.py`), so installing `x-search-tool` into `~/.hermes/plugins/` automatically adds:
+- **Right Sidebar Pane** (`360px`, toggleable via `⌘⇧X` / `Ctrl+Shift+X` or the status bar chip) without taking over your main chat workspace
+- **3 Compact Tabs** (`Search` with Recent/Archive + URL/ID Post Lookup & quick filters, `Trends` volume chart, `Settings` with inline `X_BEARER_TOKEN` setup, Search Defaults, and live `LogView` diagnostics)
+- **⌘K Command Palette** entries (`Open X Search`, `X Search: Credentials & Logs`) & **Status Bar Chip**
+- **Scoped Backend API** mounted at `/api/plugins/x-search/` (`status`, `search`, `counts`, `post`, `rate-limits`, `credentials`, `test-connection`, `logs`, `logging`)
+
+For local Desktop UI development with live hot-reload:
+```bash
+ln -s /path/to/x-search-tool ~/.hermes/plugins/x-search
+
+# Edit modular sources under desktop-src/ and rebuild desktop/plugin.js:
+node scripts/build_desktop_plugin.mjs
+```
+Then enable **X Search** in **Capabilities → Plugins** and configure `X_BEARER_TOKEN` in the native **Desktop Settings** page (**Settings → Plugins → X Search** or inside the sidebar **Settings** tab).
+
+---
+
 ## Usage with Other MCP Hosts (Claude Code, Cursor, Windsurf)
 
 ### Claude Code CLI
@@ -299,9 +351,19 @@ Returns remaining API requests and countdown seconds until rate limit reset.
 
 ---
 
+## Security & Network Disclosures
+
+- **Outbound Network Access:** All API calls are read-only HTTPS requests sent exclusively to `https://api.x.com` (X API v2). No telemetry, analytics, or third-party endpoints are contacted.
+- **Credential Persistence:** `X_BEARER_TOKEN` (or `TWITTER_BEARER_TOKEN`) is stored in `~/.hermes/.env` (or your project `.env` / environment) and resolved via Hermes `secret_scope` so profile isolation is preserved.
+- **Configuration Reads:** The native Hermes plugin reads non-secret defaults (`default_max_results`, `default_sort_order`, `log_level`, `log_requests`) from `~/.hermes/config.yaml`.
+- **Redacted Activity Log:** Plugin logs are captured in a bounded in-memory ring buffer (last 200 entries) that redacts `Bearer` tokens and configured `X_BEARER_TOKEN` / `TWITTER_BEARER_TOKEN` values before storing or displaying entries in the Desktop UI.
+- **OAuth Module Scope:** `src/x_search/oauth.py` implements OAuth 2.1 / PKCE solely for the optional remote Streamable-HTTP/SSE MCP server (e.g., Google Gemini Spark). It is **unused** by the native Hermes plugin and local stdio MCP mode.
+
+---
+
 ## Testing & Quality
 
-Run the automated test suite (68 tests):
+Run the automated test suite:
 ```bash
 uv run pytest -v
 ```

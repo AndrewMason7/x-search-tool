@@ -5,13 +5,13 @@ import logging
 import os
 import random
 import re
+import threading
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
 from urllib.parse import urlparse
 
 import httpx
-from dotenv import find_dotenv, load_dotenv
 
 from x_search.models import (
     Author,
@@ -22,8 +22,6 @@ from x_search.models import (
     RateLimitStatus,
     SearchResponse,
 )
-
-load_dotenv(find_dotenv(usecwd=True))
 
 logger = logging.getLogger("x_search.client")
 
@@ -133,6 +131,7 @@ class XClient:
         timeout: float | httpx.Timeout = DEFAULT_TIMEOUT,
         max_retries: int = 2,
         backoff_base: float = 0.2,
+        user_agent: str | None = None,
     ) -> None:
         token = (
             bearer_token or os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
@@ -146,11 +145,12 @@ class XClient:
         self._timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
         self._max_retries = max_retries
         self._backoff_base = backoff_base
+        self._rate_limit_lock = threading.Lock()
         self._rate_limits: dict[str, RateLimitStatus] = {}
 
         self._headers = {
             "Authorization": f"Bearer {self._bearer_token}",
-            "User-Agent": "x-search-tool/0.2.0",
+            "User-Agent": user_agent or "x-search-tool/0.2.0",
             "Accept": "application/json",
         }
 
@@ -195,31 +195,38 @@ class XClient:
         except RuntimeError:
             curr_loop = None
 
-        if (
-            self._internal_client is not None
-            and not self._internal_client.is_closed
-            and self._lock_loop is not None
-            and self._lock_loop is not curr_loop
-        ):
-            logger.debug("Event loop changed; refreshing internal HTTP client")
-            try:
-                await self._internal_client.aclose()
-            except Exception:
-                pass
-            self._internal_client = None
+        async with self._get_lock():
+            if (
+                self._internal_client is not None
+                and not self._internal_client.is_closed
+                and self._lock_loop is not None
+                and self._lock_loop is not curr_loop
+            ):
+                logger.debug("Event loop changed; refreshing internal HTTP client")
+                try:
+                    await self._internal_client.aclose()
+                except Exception:
+                    pass
+                self._internal_client = None
 
-        if self._internal_client is None or self._internal_client.is_closed:
-            async with self._get_lock():
-                if self._internal_client is None or self._internal_client.is_closed:
-                    self._internal_client = httpx.AsyncClient(
-                        timeout=self._timeout,
-                        limits=httpx.Limits(
-                            max_keepalive_connections=10,
-                            max_connections=20,
-                            keepalive_expiry=30.0,
-                        ),
-                    )
-        return self._internal_client
+            if self._internal_client is None or self._internal_client.is_closed:
+                verify: Any = True
+                try:
+                    from agent.ssl_verify import resolve_httpx_verify
+
+                    verify = resolve_httpx_verify(base_url=self.BASE_URL)
+                except ImportError:
+                    verify = True
+                self._internal_client = httpx.AsyncClient(
+                    timeout=self._timeout,
+                    verify=verify,
+                    limits=httpx.Limits(
+                        max_keepalive_connections=10,
+                        max_connections=20,
+                        keepalive_expiry=30.0,
+                    ),
+                )
+            return self._internal_client
 
     async def aclose(self) -> None:
         """Close managed network resources."""
@@ -245,8 +252,11 @@ class XClient:
 
     def _update_rate_limit(self, endpoint_key: str, headers: httpx.Headers) -> None:
         status = RateLimitStatus.from_headers(headers)
-        self._rate_limits[endpoint_key] = status
-        self._rate_limits["_last"] = status
+        if status.limit is None and status.remaining is None and status.reset_at is None:
+            return
+        with self._rate_limit_lock:
+            self._rate_limits[endpoint_key] = status
+            self._rate_limits["_last"] = status
         logger.debug(
             "Rate limit updated for %s: %s/%s remaining (resets in %ss)",
             endpoint_key,
@@ -255,13 +265,17 @@ class XClient:
             status.reset_seconds,
         )
 
-    def get_rate_limit_status(self, endpoint_key: str = "search") -> RateLimitStatus:
+    def get_rate_limit_status(
+        self, endpoint_key: str = "search", *, fallback_to_last: bool = True
+    ) -> RateLimitStatus:
         """Returns the rate limit status for a specific endpoint category or most recent."""
-        return (
-            self._rate_limits.get(endpoint_key)
-            or self._rate_limits.get("_last")
-            or RateLimitStatus()
-        )
+        with self._rate_limit_lock:
+            status = self._rate_limits.get(endpoint_key)
+            if status is not None:
+                return status
+            if fallback_to_last:
+                return self._rate_limits.get("_last") or RateLimitStatus()
+            return RateLimitStatus()
 
     def _parse_error_response(self, response: httpx.Response) -> str:
         try:
@@ -280,6 +294,12 @@ class XClient:
             return response.text or f"HTTP {response.status_code}"
 
     def _extract_retry_after(self, headers: httpx.Headers) -> float | None:
+        try:
+            from agent.retry_utils import parse_retry_after_seconds
+
+            return parse_retry_after_seconds(headers)
+        except ImportError:
+            pass
         retry_after = headers.get("retry-after")
         if not retry_after:
             return None
@@ -303,12 +323,12 @@ class XClient:
         params: dict[str, Any] | None = None,
         endpoint_key: str = "search",
     ) -> dict[str, Any]:
-        client = await self._get_http_client()
         headers = self._get_headers()
 
         attempt = 0
         while True:
             try:
+                client = await self._get_http_client()
                 logger.debug(
                     "Sending HTTP %s request to %s (endpoint=%s, attempt=%d)",
                     method,
@@ -431,6 +451,8 @@ class XClient:
         max_results: int = 10,
         next_token: str | None = None,
         sort_order: str = "recency",
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> SearchResponse:
         """Search recent posts (last 7 days) on X."""
         clean_query = query.strip()
@@ -454,6 +476,16 @@ class XClient:
             "user.fields": "username,name,verified,profile_image_url",
             "sort_order": sort_order,
         }
+        validated_start = None
+        validated_end = None
+        if start_time and start_time.strip():
+            validated_start = validate_iso_timestamp("start_time", start_time)
+            params["start_time"] = validated_start
+        if end_time and end_time.strip():
+            validated_end = validate_iso_timestamp("end_time", end_time)
+            params["end_time"] = validated_end
+        validate_time_range(validated_start, validated_end)
+
         if next_token and next_token.strip():
             params["next_token"] = next_token.strip()
 
@@ -572,6 +604,11 @@ class XClient:
         clean_query = query.strip()
         if not clean_query:
             raise XValidationError("Query cannot be empty.")
+        max_query_len = 1024 if full_archive else 512
+        if len(clean_query) > max_query_len:
+            raise XValidationError(
+                f"Query too long ({len(clean_query)} chars); maximum is {max_query_len} characters."
+            )
         clean_granularity = granularity.strip().lower()
         if clean_granularity not in ("day", "hour", "minute"):
             raise XValidationError(
@@ -629,7 +666,7 @@ class XClient:
 
         return PostCountsResponse(
             total_count=total_count,
-            granularity=granularity,
+            granularity=clean_granularity,
             buckets=buckets,
             next_token=meta.get("next_token"),
         )

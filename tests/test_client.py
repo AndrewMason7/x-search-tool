@@ -1,5 +1,8 @@
 """Unit tests for X API v2 client."""
 
+import sys
+import types
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -658,3 +661,70 @@ def test_calculate_backoff_jitter():
     for _ in range(20):
         val = client._calculate_backoff(3)
         assert 0.01 <= val <= 8.0
+
+
+@pytest.mark.asyncio
+async def test_search_recent_forwards_start_time_and_end_time(sample_search_json: dict[str, Any]):
+    captured_params: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/2/tweets/search/recent"
+        captured_params.update(dict(request.url.params))
+        return httpx.Response(200, json=sample_search_json)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = XClient(bearer_token="test_token", http_client=http_client)
+        res = await client.search_recent(
+            query="python",
+            start_time="2026-11-25T00:00:00Z",
+            end_time="2026-11-30T23:59:59Z",
+        )
+        assert len(res.posts) == 2
+        assert captured_params["start_time"] == "2026-11-25T00:00:00Z"
+        assert captured_params["end_time"] == "2026-11-30T23:59:59Z"
+
+        with pytest.raises(XValidationError, match="must be earlier than end_time"):
+            await client.search_recent(
+                query="python",
+                start_time="2026-11-30T23:59:59Z",
+                end_time="2026-11-25T00:00:00Z",
+            )
+
+
+def test_extract_retry_after_integer_and_http_date(monkeypatch: pytest.MonkeyPatch):
+    client = XClient(bearer_token="test_token")
+
+    # Standalone fallback handles integer Retry-After values and rejects invalid/missing ones
+    assert client._extract_retry_after(httpx.Headers({"retry-after": "45"})) == 45.0
+    assert client._extract_retry_after(httpx.Headers({"retry-after": " 12 "})) == 12.0
+    assert client._extract_retry_after(httpx.Headers({})) is None
+    assert client._extract_retry_after(httpx.Headers({"retry-after": "not-a-number"})) is None
+
+    # When Hermes agent.retry_utils is available, _extract_retry_after delegates both
+    # integer and RFC HTTP-date Retry-After headers to parse_retry_after_seconds.
+    fake_agent = types.ModuleType("agent")
+    fake_retry_utils = types.ModuleType("agent.retry_utils")
+    seen_headers: list[str | None] = []
+
+    def _fake_parse_retry_after(headers: httpx.Headers) -> float | None:
+        raw = headers.get("retry-after")
+        seen_headers.append(raw)
+        if not raw:
+            return None
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return float(stripped)
+        dt = parsedate_to_datetime(stripped)
+        assert dt is not None
+        return 120.0
+
+    fake_retry_utils.parse_retry_after_seconds = _fake_parse_retry_after  # type: ignore[attr-defined]
+    fake_agent.retry_utils = fake_retry_utils  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.retry_utils", fake_retry_utils)
+
+    assert client._extract_retry_after(httpx.Headers({"retry-after": "30"})) == 30.0
+    http_date = "Wed, 21 Oct 2026 07:28:00 GMT"
+    assert client._extract_retry_after(httpx.Headers({"retry-after": http_date})) == 120.0
+    assert seen_headers == ["30", http_date]

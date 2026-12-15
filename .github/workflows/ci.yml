@@ -40,3 +40,14 @@ jobs:
 
       - name: Run tests with Pytest
         run: uv run pytest -v
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Desktop plugin bundle
+        run: node scripts/build_desktop_plugin.mjs --check
+
+      - name: Smoke check package build
+        run: uv build

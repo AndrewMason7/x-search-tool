@@ -1,0 +1,6 @@
+{
+  "name": "x-search",
+  "version": "0.2.0",
+  "description": "X (Twitter) Search backend API for Hermes Desktop",
+  "api": "plugin_api.py"
+}

@@ -18,6 +18,8 @@ import argparse
 import os
 import sys
 
+from dotenv import find_dotenv, load_dotenv
+
 from x_search.http_server import (
     DEFAULT_HOST,
     DEFAULT_MESSAGE_PATH,
@@ -123,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     """Run the MCP server over the transport(s) selected on the command line."""
+    load_dotenv(find_dotenv(usecwd=True))
     args = build_parser().parse_args()
     configure_logging()
 
