@@ -1,4 +1,5 @@
-import { atom, host } from '@hermes/plugin-sdk'
+import { Codicon, atom, host } from '@hermes/plugin-sdk'
+import { jsx } from 'react/jsx-runtime'
 import {
   PANE_ID,
   PLUGIN_ID,
@@ -49,7 +50,8 @@ export function openSidebarPane(ctx, renderPane, tab = 'search') {
     }
     const close = host.openWorkspace(PLUGIN_ID, {
       title: 'X Search',
-      dock: { pane: 'workspace', pos: 'right' },
+      surface: 'tool-panel',
+      tabLead: jsx(Codicon, { name: 'search', size: 13 }),
       minWidth: '22rem',
       render: renderPane,
       onClose: () => {
@@ -77,9 +79,35 @@ export function openSidebarPane(ctx, renderPane, tab = 'search') {
   }
 }
 
+export function syncLegacyPaneVisibility() {
+  if (
+    typeof host.openWorkspace === 'function' ||
+    typeof host.paneVisibility !== 'function'
+  ) {
+    return () => {}
+  }
+  const $visible = host.paneVisibility(PANE_ID)
+  $paneOpen.set(Boolean($visible.get()))
+  return $visible.listen((visible) => {
+    $paneOpen.set(Boolean(visible))
+  })
+}
+
 export function toggleSidebarPane(ctx, renderPane, tab = 'search') {
-  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
-    closeSidebarPane(ctx, { persist: true })
+  if (typeof host.openWorkspace === 'function') {
+    if ($paneOpen.get() && typeof activePaneCloser === 'function') {
+      closeSidebarPane(ctx, { persist: true })
+      return
+    }
+    openSidebarPane(ctx, renderPane, tab)
+    return
+  }
+  if ($paneOpen.get()) {
+    if (typeof host.dismissPane === 'function') {
+      host.dismissPane(PANE_ID)
+    } else if (ctx && typeof ctx.runAction === 'function') {
+      void ctx.runAction('view.toggleRightSidebar')
+    }
     return
   }
   openSidebarPane(ctx, renderPane, tab)

@@ -5,6 +5,7 @@ import {
   SegmentedControl,
   Separator,
   haptic,
+  isSubmitEnter,
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { GRANULARITY_OPTIONS, SEARCH_SCOPE_OPTIONS } from '../config.js'
@@ -38,6 +39,12 @@ export function TrendsTab({ search, onOpenExternal, onSendToComposer }) {
                   onClear: () => search.setQuery(''),
                   placeholder: 'Topic or query to count matching posts...',
                   loading: search.loading,
+                  escapeClears: true,
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' && !isSubmitEnter(e)) {
+                      e.preventDefault()
+                    }
+                  },
                 }),
               }),
               jsx(Button, {

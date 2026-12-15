@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
+from x_search import logging_state
 from x_search.client import (
     XAPIAuthError,
     XAPIError,
@@ -130,17 +134,77 @@ class _ClientLease:
             return self._in_flight == 0
 
 
+_MAX_CACHED_CLIENTS = 8
+_RATE_LIMIT_ENDPOINTS = ("search", "search_all", "tweets", "counts")
+
 _runner_slot: SingletonSlot = SingletonSlot()
 _runner_lock = threading.Lock()
-_client_slot: SingletonSlot = SingletonSlot()
 _client_token_lock = threading.Lock()
-_client_token_cache: str | None = None
+_client_leases: OrderedDict[str, _ClientLease] = OrderedDict()
 _active_runner: _AsyncRunner | None = None
-_active_lease: _ClientLease | None = None
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_snapshots: OrderedDict[str, dict[str, RateLimitStatus]] = OrderedDict()
 
 _DEFAULT_MAX_RESULTS = 10
 _DEFAULT_SORT_ORDER = "recency"
 _ALLOWED_SORT_ORDERS = {"recency", "relevancy"}
+_config_getter: Callable[..., Any] | None = None
+
+
+def token_digest(token: str) -> str:
+    """Return a non-reversible SHA-256 hex digest for keying per-profile state."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def set_config_getter(getter: Callable[..., Any] | None) -> None:
+    """Register or clear the live Hermes plugin config getter callback."""
+    global _config_getter
+    _config_getter = getter if callable(getter) else None
+
+
+def _read_live_config(key: str, default: Any) -> Any:
+    getter = _config_getter
+    if not callable(getter):
+        return default
+    try:
+        return getter(key, default=default)
+    except TypeError:
+        try:
+            value = getter(key)
+            return default if value is None else value
+        except Exception:
+            return default
+    except Exception:
+        return default
+
+
+def _get_default_max_results() -> int:
+    val = _read_live_config("default_max_results", _DEFAULT_MAX_RESULTS)
+    if isinstance(val, int) and not isinstance(val, bool) and 10 <= val <= 100:
+        return val
+    return _DEFAULT_MAX_RESULTS
+
+
+def _get_default_sort_order() -> str:
+    val = _read_live_config("default_sort_order", _DEFAULT_SORT_ORDER)
+    if isinstance(val, str) and val in _ALLOWED_SORT_ORDERS:
+        return val
+    return _DEFAULT_SORT_ORDER
+
+
+def _refresh_live_logging_config() -> None:
+    if _config_getter is None:
+        return
+    current = logging_state.get_logging_config()
+    raw_level = _read_live_config("log_level", current["log_level"])
+    raw_requests = _read_live_config("log_requests", current["log_requests"])
+    new_level = raw_level if isinstance(raw_level, str) else None
+    new_requests = raw_requests if isinstance(raw_requests, bool) else None
+    if (new_level and new_level.strip().upper() != current["log_level"]) or (
+        new_requests is not None and new_requests != current["log_requests"]
+    ):
+        logging_state.apply_logging_config(log_level=new_level, log_requests=new_requests)
 
 
 def configure_defaults(
@@ -208,77 +272,146 @@ def _close_client_safely(client: XClient, runner: _AsyncRunner | None = None) ->
         pass
 
 
-def _get_client() -> XClient:
-    """Return a thread-safe lazy XClient, retiring stale clients without mid-flight close."""
-    global _client_token_cache, _active_lease
+def record_rate_limits_from_client(digest: str, client: XClient) -> None:
+    """Sync observed endpoint rate limits from an XClient into the shared token-scoped store."""
+    if not digest:
+        return
+    observed: dict[str, RateLimitStatus] = {}
+    for ep in _RATE_LIMIT_ENDPOINTS:
+        try:
+            status = client.get_rate_limit_status(ep, fallback_to_last=False)
+        except Exception:
+            continue
+        if status.limit is not None or status.remaining is not None or status.reset_at is not None:
+            observed[ep] = status
+    if not observed:
+        return
+    with _rate_limit_lock:
+        bucket = _rate_limit_snapshots.get(digest)
+        if bucket is None:
+            bucket = {}
+            _rate_limit_snapshots[digest] = bucket
+        else:
+            _rate_limit_snapshots.move_to_end(digest)
+        bucket.update(observed)
+        while len(_rate_limit_snapshots) > _MAX_CACHED_CLIENTS:
+            _rate_limit_snapshots.popitem(last=False)
+
+
+def get_shared_rate_limit_status(digest: str, endpoint: str) -> RateLimitStatus:
+    """Return the shared rate-limit snapshot for a token digest and endpoint."""
+    if not digest:
+        return RateLimitStatus()
+    with _rate_limit_lock:
+        bucket = _rate_limit_snapshots.get(digest)
+        if bucket is None:
+            return RateLimitStatus()
+        return bucket.get(endpoint, RateLimitStatus())
+
+
+def get_shared_rate_limits_map(digest: str) -> dict[str, RateLimitStatus]:
+    """Return a snapshot dict of all endpoint rate limits for a token digest."""
+    if not digest:
+        return {ep: RateLimitStatus() for ep in _RATE_LIMIT_ENDPOINTS}
+    with _rate_limit_lock:
+        bucket = _rate_limit_snapshots.get(digest) or {}
+        return {ep: bucket.get(ep, RateLimitStatus()) for ep in _RATE_LIMIT_ENDPOINTS}
+
+
+def _get_or_create_client_lease(*, acquire: bool) -> tuple[XClient, _ClientLease]:
+    """Fetch or create a token-isolated XClient and optionally acquire its lease atomically."""
     token = resolve_bearer_token()
     if not token:
         raise XCredentialsError(_CREDENTIALS_HELP)
 
-    stale_to_close: XClient | None = None
+    digest = token_digest(token)
+    evicted_to_close: list[XClient] = []
     with _client_token_lock:
-        if _client_token_cache is not None and _client_token_cache != token:
-            if _active_lease is not None and _active_lease.retire():
-                stale_to_close = _active_lease.client
-            _active_lease = None
-            _client_slot.reset()
-        _client_token_cache = token
-
-        def _build() -> XClient:
-            global _active_lease
+        lease = _client_leases.get(digest)
+        if lease is not None:
+            _client_leases.move_to_end(digest)
+        else:
             client = XClient(bearer_token=token, user_agent=_resolve_user_agent())
-            _active_lease = _ClientLease(client)
-            return client
+            lease = _ClientLease(client)
+            _client_leases[digest] = lease
+            while len(_client_leases) > _MAX_CACHED_CLIENTS:
+                _, evicted = _client_leases.popitem(last=False)
+                if evicted.retire():
+                    evicted_to_close.append(evicted.client)
+        if acquire:
+            lease.acquire()
 
-        client = _client_slot.get(_build)
+    for stale in evicted_to_close:
+        _close_client_safely(stale)
 
-    if stale_to_close is not None:
-        _close_client_safely(stale_to_close)
+    return lease.client, lease
 
+
+def _get_client() -> XClient:
+    """Return a thread-safe lazy XClient scoped to the active bearer token."""
+    client, _ = _get_or_create_client_lease(acquire=False)
     return client
+
+
+_DEFAULT_GET_CLIENT = _get_client
 
 
 @contextmanager
 def _leased_client() -> Iterator[XClient]:
     """Acquire an in-flight lease on the active XClient (supports _get_client patching)."""
-    client = _get_client()
-    lease: _ClientLease | None = None
-    with _client_token_lock:
-        if _active_lease is not None and _active_lease.client is client:
-            if _active_lease.acquire():
-                lease = _active_lease
+    if _get_client is not _DEFAULT_GET_CLIENT:
+        client = _get_client()
+        lease: _ClientLease | None = None
+        digest = ""
+    else:
+        client, lease = _get_or_create_client_lease(acquire=True)
+        digest = token_digest(client.bearer_token)
     try:
         yield client
     finally:
+        if digest:
+            record_rate_limits_from_client(digest, client)
         if lease is not None and lease.release():
             _close_client_safely(lease.client)
 
 
-def reset_runtime() -> None:
-    """Reset cached client, token, runner, and defaults (intended for tests)."""
-    global _client_token_cache, _active_lease, _active_runner
-    global _DEFAULT_MAX_RESULTS, _DEFAULT_SORT_ORDER
+def reset_clients() -> None:
+    """Retire and close all cached XClient instances without resetting defaults."""
+    to_close: list[XClient] = []
     with _client_token_lock:
-        _client_token_cache = None
-        lease = _active_lease
-        _active_lease = None
-        _client_slot.reset()
+        while _client_leases:
+            _, lease = _client_leases.popitem(last=False)
+            if lease.retire():
+                to_close.append(lease.client)
+
+    runner = _active_runner
+    if runner is not None:
+        for client in to_close:
+            _close_client_safely(client, runner=runner)
+
+
+def reset_runtime() -> None:
+    """Reset cached clients, runner, rate-limit snapshots, and defaults."""
+    global _active_runner, _DEFAULT_MAX_RESULTS, _DEFAULT_SORT_ORDER, _config_getter
+    reset_clients()
 
     with _runner_lock:
         runner = _active_runner
         _active_runner = None
         _runner_slot.reset()
 
-    if lease is not None and lease.retire() and runner is not None:
-        _close_client_safely(lease.client, runner=runner)
-
     if runner is not None:
         try:
             runner.close()
         except Exception:
             pass
+
+    with _rate_limit_lock:
+        _rate_limit_snapshots.clear()
+
     _DEFAULT_MAX_RESULTS = 10
     _DEFAULT_SORT_ORDER = "recency"
+    _config_getter = None
 
 
 def _serialize_post(post: Post) -> dict[str, Any]:
@@ -433,17 +566,48 @@ def _optional_str(value: Any, name: str) -> str | None:
     return value
 
 
+def _sanitize_log_target(text: str, max_len: int = 120) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) > max_len:
+        return f"{collapsed[: max_len - 3]}..."
+    return collapsed
+
+
+def _format_remaining_quota(client: XClient, endpoint: str) -> str:
+    try:
+        rl = client.get_rate_limit_status(endpoint, fallback_to_last=False)
+        if rl.remaining is not None:
+            return str(rl.remaining)
+    except Exception:
+        pass
+    return "unknown"
+
+
 def search_recent_posts(args: dict[str, Any], **kwargs: Any) -> str:
     """Hermes handler for searching recent posts (last 7 days) on X."""
 
     def _exec() -> dict[str, Any]:
+        _refresh_live_logging_config()
         payload = _require_args_dict(args)
         query = payload.get("query")
         if not isinstance(query, str) or not query.strip():
             raise XValidationError("Missing required parameter 'query'.")
-        max_results = _coerce_int(payload.get("max_results"), _DEFAULT_MAX_RESULTS, "max_results")
+        max_results = _coerce_int(
+            payload.get("max_results"), _get_default_max_results(), "max_results"
+        )
         next_token = _optional_str(payload.get("next_token"), "next_token")
-        sort_order = _optional_str(payload.get("sort_order"), "sort_order") or _DEFAULT_SORT_ORDER
+        sort_order = _optional_str(payload.get("sort_order"), "sort_order") or (
+            _get_default_sort_order()
+        )
+        start_time = _optional_str(payload.get("start_time"), "start_time")
+        end_time = _optional_str(payload.get("end_time"), "end_time")
+        extra_kwargs: dict[str, Any] = {}
+        if start_time is not None:
+            extra_kwargs["start_time"] = start_time
+        if end_time is not None:
+            extra_kwargs["end_time"] = end_time
+
+        started = time.perf_counter()
         with _leased_client() as client:
             res = _get_runner().run(
                 client.search_recent(
@@ -451,8 +615,16 @@ def search_recent_posts(args: dict[str, Any], **kwargs: Any) -> str:
                     max_results=max_results,
                     next_token=next_token,
                     sort_order=sort_order,
+                    **extra_kwargs,
                 )
             )
+            remaining = _format_remaining_quota(client, "search")
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        logging_state.record_activity(
+            "INFO",
+            f"search_recent_posts query={_sanitize_log_target(query)!r} scope=recent "
+            f"results={res.result_count} latency={latency_ms}ms remaining={remaining}",
+        )
         return _serialize_search_response(res, scope="recent")
 
     return _run_tool(_exec)
@@ -462,15 +634,22 @@ def search_full_archive_posts(args: dict[str, Any], **kwargs: Any) -> str:
     """Hermes handler for full-archive search on X (March 2006 to present)."""
 
     def _exec() -> dict[str, Any]:
+        _refresh_live_logging_config()
         payload = _require_args_dict(args)
         query = payload.get("query")
         if not isinstance(query, str) or not query.strip():
             raise XValidationError("Missing required parameter 'query'.")
         start_time = _optional_str(payload.get("start_time"), "start_time")
         end_time = _optional_str(payload.get("end_time"), "end_time")
-        max_results = _coerce_int(payload.get("max_results"), _DEFAULT_MAX_RESULTS, "max_results")
+        max_results = _coerce_int(
+            payload.get("max_results"), _get_default_max_results(), "max_results"
+        )
         next_token = _optional_str(payload.get("next_token"), "next_token")
-        sort_order = _optional_str(payload.get("sort_order"), "sort_order") or _DEFAULT_SORT_ORDER
+        sort_order = _optional_str(payload.get("sort_order"), "sort_order") or (
+            _get_default_sort_order()
+        )
+
+        started = time.perf_counter()
         with _leased_client() as client:
             res = _get_runner().run(
                 client.search_all(
@@ -482,6 +661,13 @@ def search_full_archive_posts(args: dict[str, Any], **kwargs: Any) -> str:
                     sort_order=sort_order,
                 )
             )
+            remaining = _format_remaining_quota(client, "search_all")
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        logging_state.record_activity(
+            "INFO",
+            f"search_full_archive_posts query={_sanitize_log_target(query)!r} scope=full_archive "
+            f"results={res.result_count} latency={latency_ms}ms remaining={remaining}",
+        )
         return _serialize_search_response(res, scope="full_archive")
 
     return _run_tool(_exec, auth_hint=_ARCHIVE_AUTH_HINT)
@@ -494,6 +680,7 @@ def get_post_counts(args: dict[str, Any], **kwargs: Any) -> str:
         full_archive_flag = args.get("full_archive") is True
 
     def _exec() -> dict[str, Any]:
+        _refresh_live_logging_config()
         payload = _require_args_dict(args)
         query = payload.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -502,6 +689,12 @@ def get_post_counts(args: dict[str, Any], **kwargs: Any) -> str:
         start_time = _optional_str(payload.get("start_time"), "start_time")
         end_time = _optional_str(payload.get("end_time"), "end_time")
         full_archive = _coerce_bool(payload.get("full_archive"), False, "full_archive")
+        next_token = _optional_str(payload.get("next_token"), "next_token")
+        extra_kwargs: dict[str, Any] = {}
+        if next_token is not None:
+            extra_kwargs["next_token"] = next_token
+
+        started = time.perf_counter()
         with _leased_client() as client:
             res = _get_runner().run(
                 client.get_counts(
@@ -510,8 +703,17 @@ def get_post_counts(args: dict[str, Any], **kwargs: Any) -> str:
                     start_time=start_time,
                     end_time=end_time,
                     full_archive=full_archive,
+                    **extra_kwargs,
                 )
             )
+            remaining = _format_remaining_quota(client, "counts")
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        scope = "full_archive" if full_archive else "recent"
+        logging_state.record_activity(
+            "INFO",
+            f"get_post_counts query={_sanitize_log_target(query)!r} scope={scope} "
+            f"results={res.total_count} latency={latency_ms}ms remaining={remaining}",
+        )
         return _serialize_post_counts(res, query=query, full_archive=full_archive)
 
     return _run_tool(_exec, auth_hint=_ARCHIVE_AUTH_HINT if full_archive_flag else None)
@@ -521,12 +723,22 @@ def get_post(args: dict[str, Any], **kwargs: Any) -> str:
     """Hermes handler for fetching a single X post by ID or URL."""
 
     def _exec() -> dict[str, Any]:
+        _refresh_live_logging_config()
         payload = _require_args_dict(args)
         post_id_or_url = payload.get("post_id_or_url")
         if not isinstance(post_id_or_url, str) or not post_id_or_url.strip():
             raise XValidationError("Missing required parameter 'post_id_or_url'.")
+
+        started = time.perf_counter()
         with _leased_client() as client:
             post = _get_runner().run(client.get_post(post_id_or_url))
+            remaining = _format_remaining_quota(client, "tweets")
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        logging_state.record_activity(
+            "INFO",
+            f"get_post target={_sanitize_log_target(post.id)!r} scope=tweets "
+            f"results=1 latency={latency_ms}ms remaining={remaining}",
+        )
         return {"post": _serialize_post(post)}
 
     return _run_tool(_exec)
@@ -536,11 +748,27 @@ def check_rate_limits(args: dict[str, Any], **kwargs: Any) -> str:
     """Hermes handler for inspecting X API rate limit status."""
 
     def _exec() -> dict[str, Any]:
+        _refresh_live_logging_config()
         payload = _require_args_dict(args)
         raw_endpoint = _optional_str(payload.get("endpoint"), "endpoint")
         endpoint = (raw_endpoint or "search").strip().lower()
+
+        started = time.perf_counter()
         with _leased_client() as client:
-            status = client.get_rate_limit_status(endpoint)
+            status = client.get_rate_limit_status(endpoint, fallback_to_last=False)
+            if status.limit is None:
+                token = resolve_bearer_token()
+                if token:
+                    shared = get_shared_rate_limit_status(token_digest(token), endpoint)
+                    if shared.limit is not None:
+                        status = shared
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        logging_state.record_activity(
+            "INFO",
+            f"check_rate_limits target={endpoint!r} scope={endpoint} "
+            f"results={1 if status.limit is not None else 0} latency={latency_ms}ms "
+            f"remaining={status.remaining if status.remaining is not None else 'unknown'}",
+        )
         return _serialize_rate_limit(status, endpoint=endpoint)
 
     return _run_tool(_exec)

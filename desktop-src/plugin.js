@@ -3,6 +3,7 @@ import {
   PALETTE_AREA,
   PANES_AREA,
   STATUSBAR_AREAS,
+  TITLEBAR_AREAS,
   host,
 } from '@hermes/plugin-sdk'
 import { jsx } from 'react/jsx-runtime'
@@ -12,8 +13,10 @@ import {
   disposeSidebarPane,
   openSidebarPane,
   resetDisposingState,
+  syncLegacyPaneVisibility,
   toggleSidebarPane,
 } from './pane-state.js'
+import { XSearchSettingsPage } from './views/settings-logs-tab.js'
 import { XSearchWorkspace } from './views/sidebar-workspace.js'
 
 export default {
@@ -66,6 +69,17 @@ export default {
             onToggle: (tab) => toggleSidebarPane(ctx, renderPane, tab),
           }),
       },
+      {
+        id: 'titlebar-chip',
+        area: TITLEBAR_AREAS.right,
+        order: 125,
+        render: () =>
+          jsx(StatusBarChip, {
+            ctx,
+            variant: 'titlebar',
+            onToggle: (tab) => toggleSidebarPane(ctx, renderPane, tab),
+          }),
+      },
     ]
 
     if (typeof host.openWorkspace !== 'function') {
@@ -79,9 +93,20 @@ export default {
     }
 
     ctx.registerMany(contributions)
+    ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: 'X Search',
+      icon: 'search',
+      render: () => jsx(XSearchSettingsPage, { ctx }),
+    })
+
+    const stopPaneSync = syncLegacyPaneVisibility()
 
     if (typeof ctx.onDispose === 'function') {
-      ctx.onDispose(() => disposeSidebarPane(ctx))
+      ctx.onDispose(() => {
+        stopPaneSync()
+        disposeSidebarPane(ctx)
+      })
     }
 
     if (

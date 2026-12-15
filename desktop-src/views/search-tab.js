@@ -8,6 +8,7 @@ import {
   Separator,
   Tip,
   haptic,
+  isSubmitEnter,
 } from '@hermes/plugin-sdk'
 import { useRef } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -59,6 +60,12 @@ export function SearchTab({ search, onOpenExternal, onSendToComposer }) {
                   placeholder: 'Search X posts or paste a status link...',
                   hints: SEARCH_HINTS,
                   loading: search.loading,
+                  escapeClears: true,
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' && !isSubmitEnter(e)) {
+                      e.preventDefault()
+                    }
+                  },
                   inputRef,
                 }),
               }),
@@ -71,6 +78,11 @@ export function SearchTab({ search, onOpenExternal, onSendToComposer }) {
               jsx(Button, {
                 size: 'sm',
                 variant: search.showFilters ? 'secondary' : 'outline',
+                'aria-label':
+                  activeFilterCount > 0
+                    ? `Toggle search filters (${activeFilterCount} active)`
+                    : 'Toggle search filters',
+                'aria-expanded': search.showFilters,
                 onClick: () => search.setShowFilters((v) => !v),
                 children: jsxs('span', {
                   className: 'flex items-center gap-1',

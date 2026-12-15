@@ -1,7 +1,6 @@
 export const PLUGIN_ID = 'x-search'
 export const PANE_ID = `${PLUGIN_ID}:pane`
 export const WORKSPACE_PANE_ID = `plugin-workspace:${PLUGIN_ID}`
-export const AGENT_SETTINGS_PATH = '/settings?tab=plugins&agent=x-search'
 export const DEV_PORTAL_URL = 'https://developer.x.com/en/portal/dashboard'
 
 export const STORAGE_RECENT_KEY = 'recentQueries'

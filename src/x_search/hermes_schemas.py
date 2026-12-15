@@ -44,6 +44,20 @@ SEARCH_RECENT_POSTS: dict[str, Any] = {
                 "enum": ["recency", "relevancy"],
                 "description": "Sort order for matching posts: 'recency' (default) or 'relevancy'.",
             },
+            "start_time": {
+                "type": "string",
+                "description": (
+                    "Oldest UTC timestamp in RFC 3339 / ISO 8601 format within the last 7 days "
+                    "(e.g. '2026-09-01T00:00:00Z')."
+                ),
+            },
+            "end_time": {
+                "type": "string",
+                "description": (
+                    "Most recent UTC timestamp in RFC 3339 / ISO 8601 format within the last 7 days "
+                    "(e.g. '2026-09-07T23:59:59Z')."
+                ),
+            },
         },
         "required": ["query"],
     },
@@ -131,6 +145,10 @@ GET_POST_COUNTS: dict[str, Any] = {
                     "Set true for historical counts back to 2006 (requires archive access). "
                     "Default false queries the last 7 days."
                 ),
+            },
+            "next_token": {
+                "type": "string",
+                "description": "Optional pagination token from a previous get_post_counts result.",
             },
         },
         "required": ["query"],

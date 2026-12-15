@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from x_search import desktop_api, logging_state
+from x_search import desktop_api, hermes_tools, logging_state
 from x_search.client import (
     XAPIAuthError,
     XClient,
@@ -39,9 +40,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 @pytest.fixture(autouse=True)
 async def _reset_desktop(monkeypatch: pytest.MonkeyPatch) -> Any:
     await desktop_api.reset_desktop_client()
+    hermes_tools.reset_runtime()
     monkeypatch.setenv("X_BEARER_TOKEN", "desktop_test_token")
     yield
     await desktop_api.reset_desktop_client()
+    hermes_tools.reset_runtime()
 
 
 def test_dashboard_manifest_is_valid() -> None:
@@ -208,7 +211,7 @@ async def test_desktop_api_error_boundaries() -> None:
 
 
 def test_dashboard_plugin_api_router_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify dashboard/plugin_api.py registers all 5 expected routes on FastAPI APIRouter."""
+    """Verify dashboard/plugin_api.py registers all 10 expected routes on FastAPI APIRouter."""
     recorded_routes: list[tuple[str, str]] = []
 
     class _StubAPIRouter:
@@ -288,8 +291,18 @@ def test_desktop_plugin_js_sdk_compliance() -> None:
     assert "atom" in source
     assert "useValue" in source
     assert "KEYBINDS_AREA" in source
+    assert "TITLEBAR_AREAS" in source
+    assert "surface: 'tool-panel'" in source
+    assert "registerSettingsPage" in source
+    assert "useQuery" in source
+    assert "useQueryClient" in source
+    assert "gatewayActivationEpoch" in source
+    assert "errorPageText" in source
+    assert "isSubmitEnter" in source
+    assert "pluginSettingsHref" in source
     assert "LogView" in source
-    assert "Switch" in source
+    assert "ToggleRow" in source
+    assert "ListRow" in source
     assert "SegmentedControl" in source
     assert "/credentials" in source
     assert "/test-connection" in source
@@ -301,11 +314,14 @@ def test_desktop_plugin_js_sdk_compliance() -> None:
     assert "opacity-85" not in source
 
     # 4b. Verify every Tailwind class exists in Hermes Desktop's compiled CSS when installed locally
-    css_candidates = list(
-        Path("/Users/andrew/.hermes/hermes-agent/apps/desktop/dist-webapp/assets").glob(
-            "main-*.css"
-        )
+    assets_dir = (
+        Path(os.environ.get("HERMES_AGENT_ROOT", str(Path.home() / ".hermes" / "hermes-agent")))
+        / "apps"
+        / "desktop"
+        / "dist-webapp"
+        / "assets"
     )
+    css_candidates = list(assets_dir.glob("main-*.css"))
     if css_candidates:
         css_text = css_candidates[0].read_text(encoding="utf-8")
         used_classes: set[str] = set()
@@ -589,3 +605,495 @@ async def test_desktop_api_100_concurrent_calls_and_token_rotation(
     assert len(results) == 100
     for r in results:
         assert r["ok"] is True, f"Concurrent desktop_api failure: {r}"
+
+
+@pytest.mark.asyncio
+async def test_multi_profile_rate_limit_isolation_and_shared_hermes_tools_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Profile A quotas never leak to Profile B, and hermes_tools quotas appear for matching token."""
+    import httpx
+
+    def _profile_a_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [], "meta": {"result_count": 0}},
+            headers={
+                "x-rate-limit-limit": "180",
+                "x-rate-limit-remaining": "142",
+                "x-rate-limit-reset": "1800000100",
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setenv("X_BEARER_TOKEN", "profile_a_token_1111")
+    with patch(
+        "x_search.client.httpx.AsyncClient",
+        side_effect=lambda **kw: real_async_client(
+            transport=httpx.MockTransport(_profile_a_handler), **kw
+        ),
+    ):
+        await desktop_api.run_search({"mode": "recent", "query": "profile a"})
+
+    status_a = await desktop_api.get_status()
+    assert status_a["rate_limits"]["search"]["tracked"] is True
+    assert status_a["rate_limits"]["search"]["remaining"] == 142
+
+    # Switch to Profile B — Profile A's quotas must not appear
+    monkeypatch.setenv("X_BEARER_TOKEN", "profile_b_token_2222")
+    status_b = await desktop_api.get_status()
+    assert status_b["rate_limits"]["search"]["tracked"] is False
+    assert status_b["rate_limits"]["search"]["remaining"] is None
+
+    rl_b_single = await desktop_api.get_rate_limits("search")
+    assert rl_b_single["ok"] is True
+    assert rl_b_single["tracked"] is False
+    assert rl_b_single["remaining"] is None
+
+    rl_b_all = await desktop_api.get_rate_limits(None)
+    assert rl_b_all["ok"] is True
+    assert all(entry["tracked"] is False for entry in rl_b_all["rate_limits"].values())
+
+    # Shared rate limits recorded by hermes_tools for Profile B appear in desktop_api.get_status()
+    def _profile_b_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [], "meta": {"result_count": 0}},
+            headers={
+                "x-rate-limit-limit": "180",
+                "x-rate-limit-remaining": "99",
+                "x-rate-limit-reset": "1800000200",
+            },
+        )
+
+    with patch(
+        "x_search.client.httpx.AsyncClient",
+        side_effect=lambda **kw: real_async_client(
+            transport=httpx.MockTransport(_profile_b_handler), **kw
+        ),
+    ):
+        tool_out = json.loads(hermes_tools.search_recent_posts({"query": "profile b"}))
+    assert tool_out["scope"] == "recent"
+
+    status_b_after = await desktop_api.get_status()
+    assert status_b_after["rate_limits"]["search"]["tracked"] is True
+    assert status_b_after["rate_limits"]["search"]["remaining"] == 99
+
+    # Switching back to Profile A still sees Profile A's original quota (142), not Profile B's (99)
+    monkeypatch.setenv("X_BEARER_TOKEN", "profile_a_token_1111")
+    status_a_again = await desktop_api.get_status()
+    assert status_a_again["rate_limits"]["search"]["remaining"] == 142
+
+
+@pytest.mark.asyncio
+async def test_save_credentials_preserves_configured_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """save_credentials() calls reset_clients() without wiping configured defaults."""
+    saved_calls: list[tuple[str, str]] = []
+    fake_cli = types.ModuleType("hermes_cli")
+    fake_cfg = types.ModuleType("hermes_cli.config")
+    fake_cfg.save_env_value_secure = lambda k, v: saved_calls.append((k, v))  # type: ignore[attr-defined]
+    fake_cli.config = fake_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake_cfg)
+
+    hermes_tools.configure_defaults(default_max_results=50, default_sort_order="relevancy")
+    assert hermes_tools._get_default_max_results() == 50
+    assert hermes_tools._get_default_sort_order() == "relevancy"
+
+    res = await desktop_api.save_credentials(
+        {"bearer_token": "tok_preserve_defaults_9999", "verify": False}
+    )
+    assert res["ok"] is True
+    assert res["verified"] is False
+    assert saved_calls == [("X_BEARER_TOKEN", "tok_preserve_defaults_9999")]
+    assert hermes_tools._get_default_max_results() == 50
+    assert hermes_tools._get_default_sort_order() == "relevancy"
+
+
+@pytest.mark.asyncio
+async def test_save_credentials_verify_false_and_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify save_credentials(verify=False), empty/whitespace token rejection, and invalid verify."""
+    saved_calls: list[tuple[str, str]] = []
+    fake_cli = types.ModuleType("hermes_cli")
+    fake_cfg = types.ModuleType("hermes_cli.config")
+    fake_cfg.save_env_value_secure = lambda k, v: saved_calls.append((k, v))  # type: ignore[attr-defined]
+    fake_cli.config = fake_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake_cfg)
+
+    bad_body = await desktop_api.save_credentials("not-a-dict")  # type: ignore[arg-type]
+    assert bad_body["ok"] is False
+    assert bad_body["code"] == "invalid_arguments"
+
+    for bad_token in ("", "   ", "\t\n", None, 12345):
+        err = await desktop_api.save_credentials({"bearer_token": bad_token})
+        assert err["ok"] is False
+        assert err["code"] == "validation_error"
+
+    for bad_verify in ("true", "false", 1, 0, []):
+        err = await desktop_api.save_credentials(
+            {"bearer_token": "valid_tok_1234", "verify": bad_verify}
+        )
+        assert err["ok"] is False
+        assert err["code"] == "invalid_arguments"
+
+    assert saved_calls == []
+
+    # verify=False must skip any network probe
+    with patch("x_search.client.httpx.AsyncClient") as mock_http:
+        ok_res = await desktop_api.save_credentials(
+            {"bearer_token": "  unverified_tok_5678  ", "verify": False}
+        )
+    mock_http.assert_not_called()
+    assert ok_res["ok"] is True
+    assert ok_res["configured"] is True
+    assert ok_res["verified"] is False
+    assert ok_res["latency_ms"] is None
+    assert ok_res["rate_limit"] is None
+    assert ok_res["masked_token"] == "unve••••5678"
+    assert saved_calls == [("X_BEARER_TOKEN", "unverified_tok_5678")]
+
+
+@pytest.mark.asyncio
+async def test_test_connection_stored_token_unconfigured_and_double_auth_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify test_connection() with stored token, missing credentials, and double-auth failure."""
+    import httpx
+
+    real_async_client = httpx.AsyncClient
+
+    # 1. Stored token with body=None and body={}
+    def _ok_counts(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [], "meta": {"total_tweet_count": 3}},
+            headers={"x-rate-limit-limit": "300", "x-rate-limit-remaining": "298"},
+        )
+
+    with patch(
+        "x_search.client.httpx.AsyncClient",
+        side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(_ok_counts), **kw),
+    ):
+        res_none = await desktop_api.test_connection(None)
+        res_empty = await desktop_api.test_connection({})
+
+    assert res_none["ok"] is True
+    assert res_none["reachable"] is True
+    assert res_none["masked_token"] == "desk••••oken"
+    assert res_empty["ok"] is True
+    assert res_empty["reachable"] is True
+    assert res_empty["masked_token"] == "desk••••oken"
+
+    # 2. Non-dict body
+    bad_body = await desktop_api.test_connection("bad")  # type: ignore[arg-type]
+    assert bad_body["ok"] is False
+    assert bad_body["code"] == "invalid_arguments"
+
+    # 3. Double-auth failure (counts -> 403, fallback search_recent -> 401)
+    def _double_auth_fail(request: httpx.Request) -> httpx.Response:
+        if "/tweets/counts/" in request.url.path:
+            return httpx.Response(403, json={"title": "Forbidden"})
+        return httpx.Response(401, json={"title": "Unauthorized"})
+
+    with patch(
+        "x_search.client.httpx.AsyncClient",
+        side_effect=lambda **kw: real_async_client(
+            transport=httpx.MockTransport(_double_auth_fail), **kw
+        ),
+    ):
+        auth_err = await desktop_api.test_connection({"bearer_token": "bad_tok_0000"})
+    assert auth_err["ok"] is False
+    assert auth_err["code"] == "auth_error"
+
+    # 4. Unconfigured stored token
+    monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("TWITTER_BEARER_TOKEN", raising=False)
+    unconf = await desktop_api.test_connection(None)
+    assert unconf["ok"] is False
+    assert unconf["code"] == "missing_credentials"
+
+
+@pytest.mark.asyncio
+async def test_get_rate_limits_all_specific_and_unknown_endpoint() -> None:
+    """Verify get_rate_limits(None) returns all 4 endpoints, plus specific and unknown endpoints."""
+    mock_client = AsyncMock(spec=XClient)
+    mock_client.bearer_token = "desktop_test_token"
+
+    def _status_for(ep: str, fallback_to_last: bool = False) -> RateLimitStatus:
+        if ep == "tweets":
+            return RateLimitStatus(limit=300, remaining=250)
+        return RateLimitStatus()
+
+    mock_client.get_rate_limit_status = MagicMock(side_effect=_status_for)
+
+    with patch("x_search.desktop_api._get_async_client", return_value=mock_client):
+        all_res = await desktop_api.get_rate_limits(None)
+        specific_res = await desktop_api.get_rate_limits("tweets")
+        unknown_res = await desktop_api.get_rate_limits("nonexistent_endpoint")
+
+    assert all_res["ok"] is True
+    assert set(all_res["rate_limits"].keys()) == {"search", "search_all", "tweets", "counts"}
+    assert all_res["rate_limits"]["tweets"]["tracked"] is True
+    assert all_res["rate_limits"]["tweets"]["remaining"] == 250
+    assert all_res["rate_limits"]["search"]["tracked"] is False
+
+    assert specific_res["ok"] is True
+    assert specific_res["endpoint"] == "tweets"
+    assert specific_res["tracked"] is True
+    assert specific_res["remaining"] == 250
+
+    assert unknown_res["ok"] is True
+    assert unknown_res["endpoint"] == "nonexistent_endpoint"
+    assert unknown_res["tracked"] is False
+    assert unknown_res["limit"] is None
+    assert unknown_res["remaining"] is None
+
+
+@pytest.mark.asyncio
+async def test_update_logging_validation_and_partial_updates() -> None:
+    """Verify update_logging() rejects invalid values and supports partial updates."""
+    logging_state.apply_logging_config(log_level="INFO", log_requests=True)
+
+    bad_body = await desktop_api.update_logging("bad")  # type: ignore[arg-type]
+    assert bad_body["ok"] is False
+    assert bad_body["code"] == "invalid_arguments"
+
+    for bad_level in ("TRACE", "VERBOSE", "", 123):
+        err = await desktop_api.update_logging({"log_level": bad_level})
+        assert err["ok"] is False
+        assert err["code"] == "validation_error"
+
+    for bad_req in ("true", "false", 1, 0):
+        err = await desktop_api.update_logging({"log_requests": bad_req})
+        assert err["ok"] is False
+        assert err["code"] == "invalid_arguments"
+
+    # Partial update: only log_level changes, log_requests stays True
+    part1 = await desktop_api.update_logging({"log_level": "warning"})
+    assert part1 == {"ok": True, "log_level": "WARNING", "log_requests": True}
+
+    # Partial update: only log_requests changes, log_level stays WARNING
+    part2 = await desktop_api.update_logging({"log_requests": False})
+    assert part2 == {"ok": True, "log_level": "WARNING", "log_requests": False}
+
+    logging_state.apply_logging_config(log_level="INFO", log_requests=True)
+
+
+@pytest.mark.asyncio
+async def test_run_counts_bool_coercion_next_token_and_missing_query() -> None:
+    """Verify run_counts() full_archive bool coercion, next_token forwarding, and missing query."""
+    bad_body = await desktop_api.run_counts("bad")  # type: ignore[arg-type]
+    assert bad_body["ok"] is False
+    assert bad_body["code"] == "invalid_arguments"
+
+    for bad_bool in ("true", "false", 1, 0):
+        err = await desktop_api.run_counts({"query": "hermes", "full_archive": bad_bool})
+        assert err["ok"] is False
+        assert err["code"] == "invalid_arguments"
+
+    for bad_query in (None, "", "   ", 123):
+        err = await desktop_api.run_counts({"query": bad_query})
+        assert err["ok"] is False
+        assert err["code"] == "validation_error"
+
+    mock_client = AsyncMock(spec=XClient)
+    mock_client.get_counts.return_value = PostCountsResponse(
+        total_count=42,
+        granularity="day",
+        buckets=[],
+        next_token="next_tok_2",
+    )
+
+    with patch("x_search.desktop_api._get_async_client", return_value=mock_client):
+        res = await desktop_api.run_counts(
+            {
+                "query": "hermes",
+                "granularity": "day",
+                "full_archive": True,
+                "next_token": "page_tok_1",
+            }
+        )
+
+    assert res["ok"] is True
+    assert res["scope"] == "full_archive"
+    assert res["next_token"] == "next_tok_2"
+    mock_client.get_counts.assert_awaited_once_with(
+        query="hermes",
+        granularity="day",
+        start_time=None,
+        end_time=None,
+        full_archive=True,
+        next_token="page_tok_1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_get_post_missing_or_empty_post_id_or_url() -> None:
+    """Verify run_get_post() rejects non-dict bodies and missing/empty post_id_or_url."""
+    bad_body = await desktop_api.run_get_post("bad")  # type: ignore[arg-type]
+    assert bad_body["ok"] is False
+    assert bad_body["code"] == "invalid_arguments"
+
+    for bad_id in (None, "", "   ", 42):
+        err = await desktop_api.run_get_post({"post_id_or_url": bad_id})
+        assert err["ok"] is False
+        assert err["code"] == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_dashboard_plugin_api_route_handler_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify every mounted FastAPI route handler in dashboard/plugin_api.py delegates cleanly."""
+    handlers: dict[tuple[str, str], Any] = {}
+
+    class _CapturingAPIRouter:
+        def get(self, path: str) -> Any:
+            def _dec(fn: Any) -> Any:
+                handlers[("GET", path)] = fn
+                return fn
+
+            return _dec
+
+        def post(self, path: str) -> Any:
+            def _dec(fn: Any) -> Any:
+                handlers[("POST", path)] = fn
+                return fn
+
+            return _dec
+
+    fake_fastapi = types.ModuleType("fastapi")
+    fake_fastapi.APIRouter = _CapturingAPIRouter  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastapi", fake_fastapi)
+
+    api_path = REPO_ROOT / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("x_search_dashboard_plugin_api_invoke", api_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+
+    mock_status = AsyncMock(return_value={"ok": True, "route": "status"})
+    mock_search = AsyncMock(return_value={"ok": True, "route": "search"})
+    mock_counts = AsyncMock(return_value={"ok": True, "route": "counts"})
+    mock_post = AsyncMock(return_value={"ok": True, "route": "post"})
+    mock_rl = AsyncMock(return_value={"ok": True, "route": "rate-limits"})
+    mock_creds = AsyncMock(return_value={"ok": True, "route": "credentials"})
+    mock_test_conn = AsyncMock(return_value={"ok": True, "route": "test-connection"})
+    mock_logs = AsyncMock(return_value={"ok": True, "route": "logs"})
+    mock_clear_logs = AsyncMock(return_value={"ok": True, "route": "logs-clear"})
+    mock_logging = AsyncMock(return_value={"ok": True, "route": "logging"})
+
+    monkeypatch.setattr(mod, "get_status", mock_status)
+    monkeypatch.setattr(mod, "run_search", mock_search)
+    monkeypatch.setattr(mod, "run_counts", mock_counts)
+    monkeypatch.setattr(mod, "run_get_post", mock_post)
+    monkeypatch.setattr(mod, "get_rate_limits", mock_rl)
+    monkeypatch.setattr(mod, "save_credentials", mock_creds)
+    monkeypatch.setattr(mod, "test_connection", mock_test_conn)
+    monkeypatch.setattr(mod, "get_logs", mock_logs)
+    monkeypatch.setattr(mod, "clear_logs", mock_clear_logs)
+    monkeypatch.setattr(mod, "update_logging", mock_logging)
+
+    assert await handlers[("GET", "/status")]() == {"ok": True, "route": "status"}
+    mock_status.assert_awaited_once_with()
+
+    assert await handlers[("POST", "/search")](
+        mod.SearchRequest(query="hermes", max_results=20)
+    ) == {"ok": True, "route": "search"}
+    mock_search.assert_awaited_once_with({"query": "hermes", "max_results": 20})
+
+    assert await handlers[("POST", "/counts")](
+        mod.CountsRequest(query="hermes", full_archive=True, next_token="nt1")
+    ) == {"ok": True, "route": "counts"}
+    mock_counts.assert_awaited_once_with(
+        {"query": "hermes", "full_archive": True, "next_token": "nt1"}
+    )
+
+    assert await handlers[("POST", "/post")](mod.PostRequest(post_id_or_url="12345")) == {
+        "ok": True,
+        "route": "post",
+    }
+    mock_post.assert_awaited_once_with({"post_id_or_url": "12345"})
+
+    assert await handlers[("GET", "/rate-limits")](endpoint="search") == {
+        "ok": True,
+        "route": "rate-limits",
+    }
+    mock_rl.assert_awaited_once_with("search")
+
+    assert await handlers[("POST", "/credentials")](
+        mod.CredentialsRequest(bearer_token="tok", verify=False)
+    ) == {"ok": True, "route": "credentials"}
+    mock_creds.assert_awaited_once_with({"bearer_token": "tok", "verify": False})
+
+    assert await handlers[("POST", "/test-connection")](None) == {
+        "ok": True,
+        "route": "test-connection",
+    }
+    assert await handlers[("POST", "/test-connection")](
+        mod.TestConnectionRequest(bearer_token="cand")
+    ) == {"ok": True, "route": "test-connection"}
+    assert mock_test_conn.await_args_list[0].args == (None,)
+    assert mock_test_conn.await_args_list[1].args == ({"bearer_token": "cand"},)
+
+    assert await handlers[("GET", "/logs")](level="WARNING", limit=25) == {
+        "ok": True,
+        "route": "logs",
+    }
+    mock_logs.assert_awaited_once_with(level="WARNING", limit=25)
+
+    assert await handlers[("POST", "/logs/clear")]() == {"ok": True, "route": "logs-clear"}
+    mock_clear_logs.assert_awaited_once_with()
+
+    assert await handlers[("POST", "/logging")](mod.LoggingRequest(log_level="DEBUG")) == {
+        "ok": True,
+        "route": "logging",
+    }
+    mock_logging.assert_awaited_once_with({"log_level": "DEBUG"})
+
+
+@pytest.mark.parametrize(
+    ("bad_snippet", "expected_label"),
+    [
+        ("import React from 'react'\n", "default import"),
+        ("import * as ReactNS from 'react'\n", "namespace import"),
+        ("const hacked = eval('1 + 1')\n", "eval("),
+        ("const fn = new Function('return 1')\n", "new Function"),
+        ("const x = window.hermesDesktop\n", "window.hermesDesktop"),
+    ],
+)
+def test_build_desktop_plugin_rejects_forbidden_constructs(
+    tmp_path: Path,
+    bad_snippet: str,
+    expected_label: str,
+) -> None:
+    """Verify scripts/build_desktop_plugin.mjs fails when forbidden constructs appear in source."""
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is not installed")
+
+    tmp_scripts = tmp_path / "scripts"
+    tmp_scripts.mkdir()
+    tmp_build = tmp_scripts / "build_desktop_plugin.mjs"
+    shutil.copy2(REPO_ROOT / "scripts" / "build_desktop_plugin.mjs", tmp_build)
+    shutil.copytree(REPO_ROOT / "desktop-src", tmp_path / "desktop-src")
+
+    target_module = tmp_path / "desktop-src" / "config.js"
+    original = target_module.read_text(encoding="utf-8")
+    target_module.write_text(f"{bad_snippet}\n{original}", encoding="utf-8")
+
+    proc = subprocess.run(
+        [node_bin, str(tmp_build), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, f"Bundler unexpectedly accepted: {bad_snippet!r}"
+    assert "Disallowed" in proc.stderr
+    assert expected_label in proc.stderr

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -65,10 +66,11 @@ class _AsyncClientLease:
         return self._in_flight == 0
 
 
+_MAX_CACHED_CLIENTS = 8
+
 _client_lock: asyncio.Lock | None = None
 _client_lock_loop: asyncio.AbstractEventLoop | None = None
-_async_lease: _AsyncClientLease | None = None
-_async_token_cache: str | None = None
+_async_leases: OrderedDict[str, _AsyncClientLease] = OrderedDict()
 
 
 def _get_lock() -> asyncio.Lock:
@@ -146,48 +148,62 @@ def _read_plugin_settings() -> dict[str, Any]:
     return defaults
 
 
-async def _get_async_client() -> XClient:
-    """Return a lazily-created async XClient, retiring stale clients without mid-flight close."""
-    global _async_lease, _async_token_cache
+async def _get_or_create_async_lease(*, acquire: bool) -> tuple[XClient, _AsyncClientLease]:
+    """Fetch or create a token-isolated async XClient and optionally acquire its lease."""
     token = resolve_bearer_token()
     if not token:
         raise XCredentialsError(_CREDENTIALS_HELP)
 
-    stale_to_close: XClient | None = None
+    digest = hermes_tools.token_digest(token)
+    evicted_to_close: list[XClient] = []
     async with _get_lock():
-        if _async_lease is not None and _async_token_cache != token:
-            if _async_lease.retire():
-                stale_to_close = _async_lease.client
-            _async_lease = None
-
-        if _async_lease is None:
-            client = XClient(bearer_token=token, user_agent=_resolve_user_agent())
-            _async_lease = _AsyncClientLease(client)
-            _async_token_cache = token
+        lease = _async_leases.get(digest)
+        if lease is not None:
+            _async_leases.move_to_end(digest)
         else:
-            client = _async_lease.client
+            client = XClient(bearer_token=token, user_agent=_resolve_user_agent())
+            lease = _AsyncClientLease(client)
+            _async_leases[digest] = lease
+            while len(_async_leases) > _MAX_CACHED_CLIENTS:
+                _, evicted = _async_leases.popitem(last=False)
+                if evicted.retire():
+                    evicted_to_close.append(evicted.client)
+        if acquire:
+            lease.acquire()
 
-    if stale_to_close is not None:
+    for stale in evicted_to_close:
         try:
-            await stale_to_close.aclose()
+            await stale.aclose()
         except Exception:
             pass
 
+    return lease.client, lease
+
+
+async def _get_async_client() -> XClient:
+    """Return a lazily-created async XClient scoped to the active bearer token."""
+    client, _ = await _get_or_create_async_lease(acquire=False)
     return client
+
+
+_DEFAULT_GET_ASYNC_CLIENT = _get_async_client
 
 
 @asynccontextmanager
 async def _leased_async_client() -> AsyncIterator[XClient]:
-    """Acquire an in-flight lease on the active async XClient (supports patching)."""
-    client = await _get_async_client()
-    lease: _AsyncClientLease | None = None
-    async with _get_lock():
-        if _async_lease is not None and _async_lease.client is client:
-            if _async_lease.acquire():
-                lease = _async_lease
+    """Acquire an in-flight lease on the active async XClient atomically inside _get_lock()."""
+    if _get_async_client is not _DEFAULT_GET_ASYNC_CLIENT:
+        client = await _get_async_client()
+        lease: _AsyncClientLease | None = None
+        digest = ""
+    else:
+        client, lease = await _get_or_create_async_lease(acquire=True)
+        digest = hermes_tools.token_digest(client.bearer_token)
     try:
         yield client
     finally:
+        if digest:
+            hermes_tools.record_rate_limits_from_client(digest, client)
         if lease is not None:
             should_close = False
             async with _get_lock():
@@ -200,17 +216,33 @@ async def _leased_async_client() -> AsyncIterator[XClient]:
 
 
 async def reset_desktop_client() -> None:
-    """Close and reset the cached async XClient (intended for tests)."""
-    global _async_lease, _async_token_cache
-    client_to_close: XClient | None = None
+    """Close and reset all cached async XClient instances (intended for tests)."""
+    clients_to_close: list[XClient] = []
     async with _get_lock():
-        if _async_lease is not None and _async_lease.retire():
-            client_to_close = _async_lease.client
-        _async_lease = None
-        _async_token_cache = None
-    if client_to_close is not None:
+        while _async_leases:
+            _, lease = _async_leases.popitem(last=False)
+            if lease.retire():
+                clients_to_close.append(lease.client)
+    for client in clients_to_close:
         try:
-            await client_to_close.aclose()
+            await client.aclose()
+        except Exception:
+            pass
+
+
+def close_all_desktop_clients_sync() -> None:
+    """Best-effort synchronous cleanup of pooled async XClient instances on plugin unload."""
+    if not _async_leases:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        loop.create_task(reset_desktop_client())
+    else:
+        try:
+            asyncio.run(reset_desktop_client())
         except Exception:
             pass
 
@@ -273,11 +305,16 @@ async def get_status() -> dict[str, Any]:
     configured = bool(token)
     settings = _read_plugin_settings()
     rate_limits: dict[str, Any] = {}
-    lease = _async_lease
-    if lease is not None:
+    if configured:
+        digest = hermes_tools.token_digest(token)
+        shared = hermes_tools.get_shared_rate_limits_map(digest)
+        lease = _async_leases.get(digest)
         for ep in _ENDPOINTS:
+            status = shared.get(ep)
+            if (status is None or status.limit is None) and lease is not None:
+                status = lease.client.get_rate_limit_status(ep, fallback_to_last=False)
             rate_limits[ep] = _serialize_rate_limit(
-                lease.client.get_rate_limit_status(ep, fallback_to_last=False),
+                status if status is not None else hermes_tools.RateLimitStatus(),
                 endpoint=ep,
             )
     else:
@@ -403,7 +440,7 @@ async def save_credentials(body: dict[str, Any]) -> dict[str, Any]:
     try:
         _persist_bearer_token(clean_token)
         await reset_desktop_client()
-        hermes_tools.reset_runtime()
+        hermes_tools.reset_clients()
         _broadcast_settings_changed()
     except Exception as exc:
         logger.exception("Failed to persist X_BEARER_TOKEN")
@@ -468,11 +505,17 @@ async def run_search(body: dict[str, Any]) -> dict[str, Any]:
                     sort_order=sort_order,
                 )
             else:
+                recent_kwargs: dict[str, Any] = {}
+                if start_time is not None:
+                    recent_kwargs["start_time"] = start_time
+                if end_time is not None:
+                    recent_kwargs["end_time"] = end_time
                 res = await client.search_recent(
                     query=query,
                     max_results=max_results,
                     next_token=next_token,
                     sort_order=sort_order,
+                    **recent_kwargs,
                 )
         latency_ms = max(1, int((time.perf_counter() - started) * 1000))
         logging_state.record_activity(
@@ -489,7 +532,10 @@ async def run_counts(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(body, dict):
         return _error_payload("invalid_arguments", "Request body must be a JSON object.")
 
-    full_archive_flag = body.get("full_archive") is True
+    try:
+        full_archive_flag = _coerce_bool(body.get("full_archive"), False, "full_archive")
+    except ValueError as exc:
+        return _error_payload("invalid_arguments", str(exc))
 
     async def _exec() -> dict[str, Any]:
         _read_plugin_settings()
@@ -499,6 +545,7 @@ async def run_counts(body: dict[str, Any]) -> dict[str, Any]:
         granularity = _optional_str(body.get("granularity"), "granularity") or "day"
         start_time = _optional_str(body.get("start_time"), "start_time")
         end_time = _optional_str(body.get("end_time"), "end_time")
+        next_token = _optional_str(body.get("next_token"), "next_token")
         full_archive = _coerce_bool(body.get("full_archive"), False, "full_archive")
         started = time.perf_counter()
         async with _leased_async_client() as client:
@@ -508,6 +555,7 @@ async def run_counts(body: dict[str, Any]) -> dict[str, Any]:
                 start_time=start_time,
                 end_time=end_time,
                 full_archive=full_archive,
+                next_token=next_token,
             )
         latency_ms = max(1, int((time.perf_counter() - started) * 1000))
         logging_state.record_activity(
@@ -548,21 +596,30 @@ async def get_rate_limits(endpoint: str | None = None) -> dict[str, Any]:
     async def _exec() -> dict[str, Any]:
         clean_arg = _optional_str(endpoint, "endpoint")
         async with _leased_async_client() as client:
+            raw_token = getattr(client, "bearer_token", None)
+            digest = (
+                hermes_tools.token_digest(raw_token)
+                if isinstance(raw_token, str) and raw_token
+                else ""
+            )
+            shared = hermes_tools.get_shared_rate_limits_map(digest)
             if clean_arg:
                 clean = clean_arg.strip().lower()
-                return _serialize_rate_limit(
-                    client.get_rate_limit_status(clean, fallback_to_last=False),
-                    endpoint=clean,
-                )
-            return {
-                "rate_limits": {
-                    ep: _serialize_rate_limit(
-                        client.get_rate_limit_status(ep, fallback_to_last=False),
-                        endpoint=ep,
-                    )
-                    for ep in _ENDPOINTS
-                }
-            }
+                status = client.get_rate_limit_status(clean, fallback_to_last=False)
+                if status.limit is None:
+                    shared_ep = shared.get(clean)
+                    if shared_ep is not None and shared_ep.limit is not None:
+                        status = shared_ep
+                return _serialize_rate_limit(status, endpoint=clean)
+            result_limits: dict[str, Any] = {}
+            for ep in _ENDPOINTS:
+                status = client.get_rate_limit_status(ep, fallback_to_last=False)
+                if status.limit is None:
+                    shared_ep = shared.get(ep)
+                    if shared_ep is not None and shared_ep.limit is not None:
+                        status = shared_ep
+                result_limits[ep] = _serialize_rate_limit(status, endpoint=ep)
+            return {"rate_limits": result_limits}
 
     return await _run_endpoint(_exec)
 

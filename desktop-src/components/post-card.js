@@ -99,6 +99,7 @@ export function PostCard({ post, onOpenExternal, onSendToComposer }) {
                 children: jsx(Button, {
                   size: 'icon-xs',
                   variant: 'ghost',
+                  'aria-label': 'Insert post into active chat composer',
                   onClick: () => void onSendToComposer(formatPostForComposer(post, false)),
                   children: jsx(Codicon, { name: 'comment-discussion', size: 13 }),
                 }),
@@ -108,6 +109,7 @@ export function PostCard({ post, onOpenExternal, onSendToComposer }) {
                 children: jsx(Button, {
                   size: 'icon-xs',
                   variant: 'secondary',
+                  'aria-label': 'Ask Hermes to analyze this post',
                   onClick: () => void onSendToComposer(formatPostForComposer(post, true)),
                   children: jsx(Codicon, { name: 'sparkle', size: 13 }),
                 }),
@@ -117,7 +119,7 @@ export function PostCard({ post, onOpenExternal, onSendToComposer }) {
                     text: post.url,
                     label: 'Copy URL',
                     appearance: 'icon',
-                    buttonSize: 'xs',
+                    buttonSize: 'icon-xs',
                   })
                 : null,
               post.url
@@ -126,6 +128,7 @@ export function PostCard({ post, onOpenExternal, onSendToComposer }) {
                     children: jsx(Button, {
                       size: 'icon-xs',
                       variant: 'ghost',
+                      'aria-label': 'Open post on X',
                       onClick: () => void onOpenExternal(post.url),
                       children: jsx(Codicon, { name: 'link-external', size: 13 }),
                     }),

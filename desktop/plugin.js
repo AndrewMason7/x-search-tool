@@ -10,6 +10,7 @@ import {
   ErrorState,
   Input,
   KEYBINDS_AREA,
+  ListRow,
   LogView,
   PALETTE_AREA,
   PANES_AREA,
@@ -23,15 +24,21 @@ import {
   Separator,
   Skeleton,
   StatusDot,
-  Switch,
+  TITLEBAR_AREAS,
   Tip,
+  ToggleRow,
   atom,
   compactNumber,
+  errorPageText,
   fmtDateTime,
+  gatewayActivationEpoch,
   haptic,
   host,
+  isSubmitEnter,
   pluginSettingsHref,
   relativeTime,
+  useQuery,
+  useQueryClient,
   useValue,
 } from '@hermes/plugin-sdk'
 import {
@@ -47,7 +54,6 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const PLUGIN_ID = 'x-search'
 const PANE_ID = `${PLUGIN_ID}:pane`
 const WORKSPACE_PANE_ID = `plugin-workspace:${PLUGIN_ID}`
-const AGENT_SETTINGS_PATH = '/settings?tab=plugins&agent=x-search'
 const DEV_PORTAL_URL = 'https://developer.x.com/en/portal/dashboard'
 
 const STORAGE_RECENT_KEY = 'recentQueries'
@@ -290,7 +296,8 @@ function openSidebarPane(ctx, renderPane, tab = 'search') {
     }
     const close = host.openWorkspace(PLUGIN_ID, {
       title: 'X Search',
-      dock: { pane: 'workspace', pos: 'right' },
+      surface: 'tool-panel',
+      tabLead: jsx(Codicon, { name: 'search', size: 13 }),
       minWidth: '22rem',
       render: renderPane,
       onClose: () => {
@@ -318,9 +325,35 @@ function openSidebarPane(ctx, renderPane, tab = 'search') {
   }
 }
 
+function syncLegacyPaneVisibility() {
+  if (
+    typeof host.openWorkspace === 'function' ||
+    typeof host.paneVisibility !== 'function'
+  ) {
+    return () => {}
+  }
+  const $visible = host.paneVisibility(PANE_ID)
+  $paneOpen.set(Boolean($visible.get()))
+  return $visible.listen((visible) => {
+    $paneOpen.set(Boolean(visible))
+  })
+}
+
 function toggleSidebarPane(ctx, renderPane, tab = 'search') {
-  if ($paneOpen.get() && typeof activePaneCloser === 'function') {
-    closeSidebarPane(ctx, { persist: true })
+  if (typeof host.openWorkspace === 'function') {
+    if ($paneOpen.get() && typeof activePaneCloser === 'function') {
+      closeSidebarPane(ctx, { persist: true })
+      return
+    }
+    openSidebarPane(ctx, renderPane, tab)
+    return
+  }
+  if ($paneOpen.get()) {
+    if (typeof host.dismissPane === 'function') {
+      host.dismissPane(PANE_ID)
+    } else if (ctx && typeof ctx.runAction === 'function') {
+      void ctx.runAction('view.toggleRightSidebar')
+    }
     return
   }
   openSidebarPane(ctx, renderPane, tab)
@@ -328,13 +361,18 @@ function toggleSidebarPane(ctx, renderPane, tab = 'search') {
 
 // ── hooks/use-x-status.js ───────────────────────────────────────────
 function useXStatus(ctx, { onDefaultSort } = {}) {
-  const [status, setStatus] = useState(null)
-  const [statusError, setStatusError] = useState(null)
+  const queryClient = useQueryClient()
+  const profile = useValue(host.state.profile)
+  const connectionId = useValue(host.state.connectionId)
+  const statusQueryKey = [PLUGIN_ID, 'status', connectionId ?? null, profile ?? null]
+
   const [refreshingLimits, setRefreshingLimits] = useState(false)
   const [restartingGateway, setRestartingGateway] = useState(false)
 
   const isMountedRef = useRef(true)
-  const statusSeqRef = useRef(0)
+  const resetSortOnNextRef = useRef(false)
+  const onDefaultSortRef = useRef(onDefaultSort)
+  onDefaultSortRef.current = onDefaultSort
 
   useEffect(() => {
     isMountedRef.current = true
@@ -343,47 +381,71 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
     }
   }, [])
 
+  const statusQuery = useQuery({
+    queryKey: statusQueryKey,
+    queryFn: async () => {
+      const epoch = gatewayActivationEpoch()
+      const res = await ctx.rest('/status')
+      if (epoch !== gatewayActivationEpoch()) {
+        throw new Error('Gateway profile changed during status request')
+      }
+      return res
+    },
+    retry: false,
+    staleTime: 10_000,
+  })
+
+  const status = statusQuery.data ?? null
+  const statusError = statusQuery.error
+    ? statusQuery.error instanceof Error
+      ? statusQuery.error.message
+      : String(statusQuery.error)
+    : null
+
+  useEffect(() => {
+    const defaultSort =
+      status && status.settings && status.settings.default_sort_order
+    if (defaultSort && onDefaultSortRef.current) {
+      const resetSortOverride = resetSortOnNextRef.current
+      resetSortOnNextRef.current = false
+      onDefaultSortRef.current(defaultSort, { resetSortOverride })
+    }
+  }, [status])
+
   const loadStatus = useCallback(
     async ({ resetSortOverride = false } = {}) => {
-      const seq = ++statusSeqRef.current
-      try {
-        const res = await ctx.rest('/status')
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(res)
-        setStatusError(null)
-        if (onDefaultSort && res && res.settings && res.settings.default_sort_order) {
-          onDefaultSort(res.settings.default_sort_order, { resetSortOverride })
-        }
-      } catch (err) {
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(null)
-        setStatusError(err instanceof Error ? err.message : String(err))
+      if (resetSortOverride) {
+        resetSortOnNextRef.current = true
       }
+      await queryClient.invalidateQueries({ queryKey: [PLUGIN_ID, 'status'] })
     },
-    [ctx, onDefaultSort],
+    [queryClient],
   )
 
   useEffect(() => {
-    void loadStatus()
     return ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void loadStatus({ resetSortOverride: true })
+      resetSortOnNextRef.current = true
+      void queryClient.invalidateQueries({ queryKey: [PLUGIN_ID, 'status'] })
     })
-  }, [ctx, loadStatus])
+  }, [ctx, queryClient])
 
   const refreshRateLimits = useCallback(async () => {
+    const epoch = gatewayActivationEpoch()
     setRefreshingLimits(true)
     try {
       const res = await ctx.rest('/rate-limits')
-      if (!isMountedRef.current) return
+      if (!isMountedRef.current || epoch !== gatewayActivationEpoch()) return
       if (res && res.ok && res.rate_limits) {
-        setStatus((prev) => (prev ? { ...prev, rate_limits: res.rate_limits } : prev))
+        queryClient.setQueryData(statusQueryKey, (prev) =>
+          prev ? { ...prev, rate_limits: res.rate_limits } : prev,
+        )
       }
     } catch (err) {
       host.notifyError(err, 'Failed to refresh X API rate limits')
     } finally {
       if (isMountedRef.current) setRefreshingLimits(false)
     }
-  }, [ctx])
+  }, [ctx, queryClient, statusQueryKey])
 
   const restartGateway = useCallback(async () => {
     haptic('tap')
@@ -456,7 +518,7 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
 
   const openAgentSettings = useCallback(() => {
     haptic('tap')
-    host.navigate(AGENT_SETTINGS_PATH || pluginSettingsHref())
+    host.navigate(pluginSettingsHref(PLUGIN_ID))
   }, [])
 
   const openPluginsPage = useCallback(() => {
@@ -898,6 +960,7 @@ function PostCard({ post, onOpenExternal, onSendToComposer }) {
                 children: jsx(Button, {
                   size: 'icon-xs',
                   variant: 'ghost',
+                  'aria-label': 'Insert post into active chat composer',
                   onClick: () => void onSendToComposer(formatPostForComposer(post, false)),
                   children: jsx(Codicon, { name: 'comment-discussion', size: 13 }),
                 }),
@@ -907,6 +970,7 @@ function PostCard({ post, onOpenExternal, onSendToComposer }) {
                 children: jsx(Button, {
                   size: 'icon-xs',
                   variant: 'secondary',
+                  'aria-label': 'Ask Hermes to analyze this post',
                   onClick: () => void onSendToComposer(formatPostForComposer(post, true)),
                   children: jsx(Codicon, { name: 'sparkle', size: 13 }),
                 }),
@@ -916,7 +980,7 @@ function PostCard({ post, onOpenExternal, onSendToComposer }) {
                     text: post.url,
                     label: 'Copy URL',
                     appearance: 'icon',
-                    buttonSize: 'xs',
+                    buttonSize: 'icon-xs',
                   })
                 : null,
               post.url
@@ -925,6 +989,7 @@ function PostCard({ post, onOpenExternal, onSendToComposer }) {
                     children: jsx(Button, {
                       size: 'icon-xs',
                       variant: 'ghost',
+                      'aria-label': 'Open post on X',
                       onClick: () => void onOpenExternal(post.url),
                       children: jsx(Codicon, { name: 'link-external', size: 13 }),
                     }),
@@ -1435,64 +1500,58 @@ function ResultsArea({
 }
 
 // ── components/status-bar-chip.js ───────────────────────────────────────────
-function StatusBarChip({ ctx, onToggle }) {
-  const [statusInfo, setStatusInfo] = useState({ configured: null, summary: null })
+function StatusBarChip({ ctx, onToggle, variant = 'statusbar' }) {
+  const { status, statusError } = useXStatus(ctx)
   const isOpen = useValue($paneOpen)
 
-  useEffect(() => {
-    let active = true
-    const check = async () => {
-      try {
-        const res = await ctx.rest('/status')
-        if (!active) return
-        const configured = Boolean(res && res.configured)
-        const recent = res && res.rate_limits && res.rate_limits.search
-        const summary =
-          recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
-        setStatusInfo({ configured, summary })
-      } catch {
-        if (active) setStatusInfo({ configured: false, summary: null })
-      }
-    }
-    void check()
-    const off = ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void check()
-    })
-    return () => {
-      active = false
-      off()
-    }
-  }, [ctx])
+  const configured = statusError
+    ? false
+    : status
+      ? Boolean(status.configured)
+      : null
+  const recent = status && status.rate_limits && status.rate_limits.search
+  const summary =
+    recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
 
-  const actionHint = isOpen ? 'Click to hide sidebar' : 'Click to open sidebar'
+  const actionHint = isOpen ? 'Click to hide X Search' : 'Click to open X Search'
   const tipLabel =
-    statusInfo.configured === true
-      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''} · ${actionHint}`
-      : statusInfo.configured === false
+    configured === true
+      ? `X Search ready${summary ? ` · ${summary}` : ''} · ${actionHint}`
+      : configured === false
         ? `X Search · Add X_BEARER_TOKEN · ${actionHint}`
         : `X Search · ${actionHint}`
+
+  const isTitlebar = variant === 'titlebar'
+  const buttonClass = isTitlebar
+    ? isOpen
+      ? 'flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+      : 'flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background) hover:text-(--ui-text-primary)'
+    : isOpen
+      ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+      : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)'
 
   return jsx(Tip, {
     label: tipLabel,
     children: jsxs('button', {
       type: 'button',
-      className: isOpen
-        ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
-        : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
+      'aria-label': isOpen ? 'Hide X Search' : 'Open X Search',
+      'aria-pressed': isOpen,
+      className: buttonClass,
       onClick: () => {
         haptic('tap')
-        onToggle(statusInfo.configured === false ? 'settings' : 'search')
+        onToggle(configured === false ? 'settings' : 'search')
       },
       children: [
         jsx(StatusDot, {
           tone:
-            statusInfo.configured === true
+            configured === true
               ? 'good'
-              : statusInfo.configured === false
+              : configured === false
                 ? 'warn'
                 : 'muted',
         }),
-        jsx('span', { children: 'X' }),
+        isTitlebar ? jsx(Codicon, { name: 'search', size: 13 }) : null,
+        jsx('span', { children: isTitlebar ? 'X Search' : 'X' }),
       ],
     }),
   })
@@ -1530,6 +1589,12 @@ function SearchTab({ search, onOpenExternal, onSendToComposer }) {
                   placeholder: 'Search X posts or paste a status link...',
                   hints: SEARCH_HINTS,
                   loading: search.loading,
+                  escapeClears: true,
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' && !isSubmitEnter(e)) {
+                      e.preventDefault()
+                    }
+                  },
                   inputRef,
                 }),
               }),
@@ -1542,6 +1607,11 @@ function SearchTab({ search, onOpenExternal, onSendToComposer }) {
               jsx(Button, {
                 size: 'sm',
                 variant: search.showFilters ? 'secondary' : 'outline',
+                'aria-label':
+                  activeFilterCount > 0
+                    ? `Toggle search filters (${activeFilterCount} active)`
+                    : 'Toggle search filters',
+                'aria-expanded': search.showFilters,
                 onClick: () => search.setShowFilters((v) => !v),
                 children: jsxs('span', {
                   className: 'flex items-center gap-1',
@@ -1742,6 +1812,12 @@ function TrendsTab({ search, onOpenExternal, onSendToComposer }) {
                   onClear: () => search.setQuery(''),
                   placeholder: 'Topic or query to count matching posts...',
                   loading: search.loading,
+                  escapeClears: true,
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' && !isSubmitEnter(e)) {
+                      e.preventDefault()
+                    }
+                  },
                 }),
               }),
               jsx(Button, {
@@ -1886,11 +1962,32 @@ function SettingsAndLogsTab({
   }, [loadLogs, logFilter])
 
   const persistPluginSettings = useCallback(async (values) => {
-    await host.request('plugins.manage', {
+    const targetProfile =
+      host.state &&
+      host.state.profile &&
+      typeof host.state.profile.get === 'function'
+        ? host.state.profile.get()
+        : null
+    const gatewayProfile =
+      host.state &&
+      host.state.gatewayProfile &&
+      typeof host.state.gatewayProfile.get === 'function'
+        ? host.state.gatewayProfile.get()
+        : null
+    const params = {
       action: 'settings',
       key: PLUGIN_ID,
       values,
-    })
+    }
+    if (
+      targetProfile &&
+      targetProfile !== gatewayProfile &&
+      typeof host.requestProfile === 'function'
+    ) {
+      await host.requestProfile(targetProfile, 'plugins.manage', params)
+      return
+    }
+    await host.request('plugins.manage', params)
   }, [])
 
   const handleSaveDefaults = useCallback(async () => {
@@ -1968,50 +2065,38 @@ function SettingsAndLogsTab({
       }),
       jsxs('div', {
         className:
-          'flex min-w-0 flex-col gap-3 rounded-md border border-(--ui-stroke-secondary) p-3',
+          'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-3',
         children: [
           jsx('span', { className: 'text-sm font-semibold', children: 'Search Defaults' }),
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-end justify-between gap-3',
-            children: [
-              jsxs('div', {
-                className: 'flex min-w-0 flex-col gap-1',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Default sort order',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: defaultSort,
-                    onChange: setDefaultSort,
-                    options: SORT_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsxs('div', {
-                className: 'flex min-w-0 flex-col gap-1',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Posts per page',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: defaultMax,
-                    onChange: setDefaultMax,
-                    options: MAX_RESULTS_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsx(Button, {
-                size: 'sm',
-                variant: 'outline',
-                loading: savingDefaults,
-                onClick: () => void handleSaveDefaults(),
-                children: 'Save Defaults',
-              }),
-            ],
+          jsx(ListRow, {
+            title: 'Default sort order',
+            description: 'Ordering used for new X post searches.',
+            action: jsx(SegmentedControl, {
+              value: defaultSort,
+              onChange: setDefaultSort,
+              options: SORT_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx(ListRow, {
+            title: 'Posts per page',
+            description: 'Maximum posts fetched per query page.',
+            action: jsx(SegmentedControl, {
+              value: defaultMax,
+              onChange: setDefaultMax,
+              options: MAX_RESULTS_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx('div', {
+            className: 'flex justify-end pt-1',
+            children: jsx(Button, {
+              size: 'sm',
+              variant: 'outline',
+              loading: savingDefaults,
+              onClick: () => void handleSaveDefaults(),
+              children: 'Save Defaults',
+            }),
           }),
         ],
       }),
@@ -2019,56 +2104,36 @@ function SettingsAndLogsTab({
         className:
           'flex min-w-0 flex-col gap-3 rounded-md border border-(--ui-stroke-secondary) p-3',
         children: [
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-center justify-between gap-2',
-            children: [
-              jsx('span', {
-                className: 'text-sm font-semibold',
-                children: 'Logging & Diagnostics',
-              }),
-              jsxs('div', {
-                className: 'flex items-center gap-2',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Log API requests',
-                  }),
-                  jsx(Switch, {
-                    checked: logRequests,
-                    disabled: savingLogging,
-                    onCheckedChange: (checked) =>
-                      void handleUpdateLogging(logLevel, Boolean(checked)),
-                  }),
-                ],
-              }),
-            ],
+          jsx('span', {
+            className: 'text-sm font-semibold',
+            children: 'Logging & Diagnostics',
           }),
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-center justify-between gap-2',
-            children: [
-              jsxs('div', {
-                className: 'flex min-w-0 flex-wrap items-center gap-2',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Log level',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: logLevel,
-                    onChange: (nextLvl) => void handleUpdateLogging(nextLvl, logRequests),
-                    options: LOG_LEVEL_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsx(Button, {
-                size: 'xs',
-                variant: 'outline',
-                loading: refreshingLimits,
-                onClick: onRefreshLimits,
-                children: 'Refresh Rate Limits',
-              }),
-            ],
+          jsx(ToggleRow, {
+            label: 'Log API requests',
+            description: 'Record X API v2 requests and rate-limit headers in diagnostics.',
+            checked: logRequests,
+            disabled: savingLogging,
+            onChange: (checked) =>
+              void handleUpdateLogging(logLevel, Boolean(checked)),
+          }),
+          jsx(ListRow, {
+            title: 'Log level',
+            action: jsx(SegmentedControl, {
+              value: logLevel,
+              onChange: (nextLvl) => void handleUpdateLogging(nextLvl, logRequests),
+              options: LOG_LEVEL_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx('div', {
+            className: 'flex justify-end',
+            children: jsx(Button, {
+              size: 'xs',
+              variant: 'outline',
+              loading: refreshingLimits,
+              onClick: onRefreshLimits,
+              children: 'Refresh Rate Limits',
+            }),
           }),
           jsx(Separator, {}),
           jsxs('div', {
@@ -2113,6 +2178,34 @@ function SettingsAndLogsTab({
         ],
       }),
     ],
+  })
+}
+
+function XSearchSettingsPage({ ctx }) {
+  const xStatus = useXStatus(ctx)
+
+  if (xStatus.statusError) {
+    const friendly = errorPageText(xStatus.statusError)
+    return jsx(ErrorState, {
+      title: 'Unable to load X Search settings',
+      description: friendly || xStatus.statusError,
+      children: jsx(Button, {
+        size: 'sm',
+        variant: 'outline',
+        onClick: () => void xStatus.loadStatus(),
+        children: 'Retry',
+      }),
+    })
+  }
+
+  return jsx(SettingsAndLogsTab, {
+    ctx,
+    status: xStatus.status,
+    onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
+    onOpenExternal: xStatus.openExternal,
+    onOpenGlobalSettings: null,
+    onRefreshLimits: () => void xStatus.refreshRateLimits(),
+    refreshingLimits: xStatus.refreshingLimits,
   })
 }
 
@@ -2189,41 +2282,54 @@ function XSearchWorkspace({ ctx }) {
         ],
       }),
       xStatus.statusError
-        ? jsx(ScrollArea, {
-            className: 'min-h-0 w-full flex-1',
-            children: jsx('div', {
-              className: 'min-w-0 w-full pr-2',
-              children: jsx(ErrorState, {
-                title: 'X Search backend not mounted (404)',
-                description:
-                  'Restart the local Hermes gateway so /api/plugins/x-search/ mounts, or if connected to a remote SSH host, install & enable x-search on that remote host too.',
-                children: jsxs('div', {
-                  className: 'flex flex-wrap items-center gap-2',
-                  children: [
-                    jsx(Button, {
-                      size: 'sm',
-                      loading: xStatus.restartingGateway,
-                      onClick: () => void xStatus.restartGateway(),
-                      children: 'Restart Gateway',
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      disabled: xStatus.restartingGateway,
-                      onClick: () => void xStatus.loadStatus(),
-                      children: 'Retry',
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'ghost',
-                      onClick: xStatus.openPluginsPage,
-                      children: 'Open Plugins',
-                    }),
-                  ],
+        ? (() => {
+            const rawError = String(xStatus.statusError)
+            const friendly = errorPageText(rawError)
+            const isNotMounted =
+              /\b404\b|not mounted|not found|plugin.*disabled/i.test(rawError) &&
+              !friendly
+            const errorTitle = isNotMounted
+              ? 'X Search backend not mounted (404)'
+              : 'X Search backend error'
+            const errorDescription = isNotMounted
+              ? `${rawError} — Restart the local Hermes gateway so /api/plugins/x-search/ mounts, or if connected to a remote SSH host, install & enable x-search on that remote host too.`
+              : friendly || rawError
+
+            return jsx(ScrollArea, {
+              className: 'min-h-0 w-full flex-1',
+              children: jsx('div', {
+                className: 'min-w-0 w-full pr-2',
+                children: jsx(ErrorState, {
+                  title: errorTitle,
+                  description: errorDescription,
+                  children: jsxs('div', {
+                    className: 'flex flex-wrap items-center gap-2',
+                    children: [
+                      jsx(Button, {
+                        size: 'sm',
+                        loading: xStatus.restartingGateway,
+                        onClick: () => void xStatus.restartGateway(),
+                        children: 'Restart Gateway',
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        disabled: xStatus.restartingGateway,
+                        onClick: () => void xStatus.loadStatus(),
+                        children: 'Retry',
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'ghost',
+                        onClick: xStatus.openPluginsPage,
+                        children: 'Open Plugins',
+                      }),
+                    ],
+                  }),
                 }),
               }),
-            }),
-          })
+            })
+          })()
         : showOnboardingOnly
           ? jsx(ScrollArea, {
               className: 'min-h-0 w-full flex-1',
@@ -2322,6 +2428,17 @@ export default {
             onToggle: (tab) => toggleSidebarPane(ctx, renderPane, tab),
           }),
       },
+      {
+        id: 'titlebar-chip',
+        area: TITLEBAR_AREAS.right,
+        order: 125,
+        render: () =>
+          jsx(StatusBarChip, {
+            ctx,
+            variant: 'titlebar',
+            onToggle: (tab) => toggleSidebarPane(ctx, renderPane, tab),
+          }),
+      },
     ]
 
     if (typeof host.openWorkspace !== 'function') {
@@ -2335,9 +2452,20 @@ export default {
     }
 
     ctx.registerMany(contributions)
+    ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: 'X Search',
+      icon: 'search',
+      render: () => jsx(XSearchSettingsPage, { ctx }),
+    })
+
+    const stopPaneSync = syncLegacyPaneVisibility()
 
     if (typeof ctx.onDispose === 'function') {
-      ctx.onDispose(() => disposeSidebarPane(ctx))
+      ctx.onDispose(() => {
+        stopPaneSync()
+        disposeSidebarPane(ctx)
+      })
     }
 
     if (

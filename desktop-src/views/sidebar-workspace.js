@@ -4,6 +4,7 @@ import {
   ScrollArea,
   SegmentedControl,
   StatusDot,
+  errorPageText,
   useValue,
 } from '@hermes/plugin-sdk'
 import { useCallback, useRef } from 'react'
@@ -90,41 +91,54 @@ export function XSearchWorkspace({ ctx }) {
         ],
       }),
       xStatus.statusError
-        ? jsx(ScrollArea, {
-            className: 'min-h-0 w-full flex-1',
-            children: jsx('div', {
-              className: 'min-w-0 w-full pr-2',
-              children: jsx(ErrorState, {
-                title: 'X Search backend not mounted (404)',
-                description:
-                  'Restart the local Hermes gateway so /api/plugins/x-search/ mounts, or if connected to a remote SSH host, install & enable x-search on that remote host too.',
-                children: jsxs('div', {
-                  className: 'flex flex-wrap items-center gap-2',
-                  children: [
-                    jsx(Button, {
-                      size: 'sm',
-                      loading: xStatus.restartingGateway,
-                      onClick: () => void xStatus.restartGateway(),
-                      children: 'Restart Gateway',
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'outline',
-                      disabled: xStatus.restartingGateway,
-                      onClick: () => void xStatus.loadStatus(),
-                      children: 'Retry',
-                    }),
-                    jsx(Button, {
-                      size: 'sm',
-                      variant: 'ghost',
-                      onClick: xStatus.openPluginsPage,
-                      children: 'Open Plugins',
-                    }),
-                  ],
+        ? (() => {
+            const rawError = String(xStatus.statusError)
+            const friendly = errorPageText(rawError)
+            const isNotMounted =
+              /\b404\b|not mounted|not found|plugin.*disabled/i.test(rawError) &&
+              !friendly
+            const errorTitle = isNotMounted
+              ? 'X Search backend not mounted (404)'
+              : 'X Search backend error'
+            const errorDescription = isNotMounted
+              ? `${rawError} — Restart the local Hermes gateway so /api/plugins/x-search/ mounts, or if connected to a remote SSH host, install & enable x-search on that remote host too.`
+              : friendly || rawError
+
+            return jsx(ScrollArea, {
+              className: 'min-h-0 w-full flex-1',
+              children: jsx('div', {
+                className: 'min-w-0 w-full pr-2',
+                children: jsx(ErrorState, {
+                  title: errorTitle,
+                  description: errorDescription,
+                  children: jsxs('div', {
+                    className: 'flex flex-wrap items-center gap-2',
+                    children: [
+                      jsx(Button, {
+                        size: 'sm',
+                        loading: xStatus.restartingGateway,
+                        onClick: () => void xStatus.restartGateway(),
+                        children: 'Restart Gateway',
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'outline',
+                        disabled: xStatus.restartingGateway,
+                        onClick: () => void xStatus.loadStatus(),
+                        children: 'Retry',
+                      }),
+                      jsx(Button, {
+                        size: 'sm',
+                        variant: 'ghost',
+                        onClick: xStatus.openPluginsPage,
+                        children: 'Open Plugins',
+                      }),
+                    ],
+                  }),
                 }),
               }),
-            }),
-          })
+            })
+          })()
         : showOnboardingOnly
           ? jsx(ScrollArea, {
               className: 'min-h-0 w-full flex-1',

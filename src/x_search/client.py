@@ -210,8 +210,16 @@ class XClient:
                 self._internal_client = None
 
             if self._internal_client is None or self._internal_client.is_closed:
+                verify: Any = True
+                try:
+                    from agent.ssl_verify import resolve_httpx_verify
+
+                    verify = resolve_httpx_verify(base_url=self.BASE_URL)
+                except ImportError:
+                    verify = True
                 self._internal_client = httpx.AsyncClient(
                     timeout=self._timeout,
+                    verify=verify,
                     limits=httpx.Limits(
                         max_keepalive_connections=10,
                         max_connections=20,
@@ -286,6 +294,12 @@ class XClient:
             return response.text or f"HTTP {response.status_code}"
 
     def _extract_retry_after(self, headers: httpx.Headers) -> float | None:
+        try:
+            from agent.retry_utils import parse_retry_after_seconds
+
+            return parse_retry_after_seconds(headers)
+        except ImportError:
+            pass
         retry_after = headers.get("retry-after")
         if not retry_after:
             return None
@@ -437,6 +451,8 @@ class XClient:
         max_results: int = 10,
         next_token: str | None = None,
         sort_order: str = "recency",
+        start_time: str | None = None,
+        end_time: str | None = None,
     ) -> SearchResponse:
         """Search recent posts (last 7 days) on X."""
         clean_query = query.strip()
@@ -460,6 +476,16 @@ class XClient:
             "user.fields": "username,name,verified,profile_image_url",
             "sort_order": sort_order,
         }
+        validated_start = None
+        validated_end = None
+        if start_time and start_time.strip():
+            validated_start = validate_iso_timestamp("start_time", start_time)
+            params["start_time"] = validated_start
+        if end_time and end_time.strip():
+            validated_end = validate_iso_timestamp("end_time", end_time)
+            params["end_time"] = validated_end
+        validate_time_range(validated_start, validated_end)
+
         if next_token and next_token.strip():
             params["next_token"] = next_token.strip()
 

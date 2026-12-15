@@ -1,66 +1,60 @@
-import { StatusDot, Tip, haptic, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useState } from 'react'
+import { Codicon, StatusDot, Tip, haptic, useValue } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
+import { useXStatus } from '../hooks/use-x-status.js'
 import { $paneOpen } from '../pane-state.js'
 
-export function StatusBarChip({ ctx, onToggle }) {
-  const [statusInfo, setStatusInfo] = useState({ configured: null, summary: null })
+export function StatusBarChip({ ctx, onToggle, variant = 'statusbar' }) {
+  const { status, statusError } = useXStatus(ctx)
   const isOpen = useValue($paneOpen)
 
-  useEffect(() => {
-    let active = true
-    const check = async () => {
-      try {
-        const res = await ctx.rest('/status')
-        if (!active) return
-        const configured = Boolean(res && res.configured)
-        const recent = res && res.rate_limits && res.rate_limits.search
-        const summary =
-          recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
-        setStatusInfo({ configured, summary })
-      } catch {
-        if (active) setStatusInfo({ configured: false, summary: null })
-      }
-    }
-    void check()
-    const off = ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void check()
-    })
-    return () => {
-      active = false
-      off()
-    }
-  }, [ctx])
+  const configured = statusError
+    ? false
+    : status
+      ? Boolean(status.configured)
+      : null
+  const recent = status && status.rate_limits && status.rate_limits.search
+  const summary =
+    recent && recent.tracked ? `${recent.remaining}/${recent.limit} recent` : null
 
-  const actionHint = isOpen ? 'Click to hide sidebar' : 'Click to open sidebar'
+  const actionHint = isOpen ? 'Click to hide X Search' : 'Click to open X Search'
   const tipLabel =
-    statusInfo.configured === true
-      ? `X Search ready${statusInfo.summary ? ` · ${statusInfo.summary}` : ''} · ${actionHint}`
-      : statusInfo.configured === false
+    configured === true
+      ? `X Search ready${summary ? ` · ${summary}` : ''} · ${actionHint}`
+      : configured === false
         ? `X Search · Add X_BEARER_TOKEN · ${actionHint}`
         : `X Search · ${actionHint}`
+
+  const isTitlebar = variant === 'titlebar'
+  const buttonClass = isTitlebar
+    ? isOpen
+      ? 'flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+      : 'flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background) hover:text-(--ui-text-primary)'
+    : isOpen
+      ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
+      : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)'
 
   return jsx(Tip, {
     label: tipLabel,
     children: jsxs('button', {
       type: 'button',
-      className: isOpen
-        ? 'flex items-center gap-1.5 rounded px-1.5 text-xs font-medium text-(--ui-text-primary) bg-(--ui-control-hover-background)'
-        : 'flex items-center gap-1.5 rounded px-1.5 text-xs text-(--ui-text-tertiary) hover:text-(--ui-text-secondary)',
+      'aria-label': isOpen ? 'Hide X Search' : 'Open X Search',
+      'aria-pressed': isOpen,
+      className: buttonClass,
       onClick: () => {
         haptic('tap')
-        onToggle(statusInfo.configured === false ? 'settings' : 'search')
+        onToggle(configured === false ? 'settings' : 'search')
       },
       children: [
         jsx(StatusDot, {
           tone:
-            statusInfo.configured === true
+            configured === true
               ? 'good'
-              : statusInfo.configured === false
+              : configured === false
                 ? 'warn'
                 : 'muted',
         }),
-        jsx('span', { children: 'X' }),
+        isTitlebar ? jsx(Codicon, { name: 'search', size: 13 }) : null,
+        jsx('span', { children: isTitlebar ? 'X Search' : 'X' }),
       ],
     }),
   })

@@ -2,6 +2,7 @@ name: x-search
 version: 0.2.0
 manifest_version: 2
 api_version: 1
+requires_hermes: ">=0.0.0"
 description: "Search recent and historical posts on X (Twitter) back to 2006, analyze tweet volume trends, inspect engagement metrics, and lookup posts via X API v2."
 author: "Andrew"
 license: MIT

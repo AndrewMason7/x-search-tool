@@ -93,6 +93,12 @@ hermes plugins enable x-search
 hermes plugins config x-search
 ```
 
+### Chat Slash Command & CLI
+
+Once enabled, you can also interact with the plugin directly from Hermes:
+- **Slash command:** `/x-search <query>` in Hermes chat to run quick searches without leaving the conversation.
+- **CLI command:** `hermes x-search` from the terminal for direct plugin queries and diagnostics.
+
 ### Validate Locally (Plugin Doctor & Catalog Gate)
 
 ```bash
@@ -118,7 +124,7 @@ ln -s /path/to/x-search-tool ~/.hermes/plugins/x-search
 # Edit modular sources under desktop-src/ and rebuild desktop/plugin.js:
 node scripts/build_desktop_plugin.mjs
 ```
-Then enable **X Search** in **Capabilities → Plugins** and configure `X_BEARER_TOKEN` in **Settings → Plugins → X Search**.
+Then enable **X Search** in **Capabilities → Plugins** and configure `X_BEARER_TOKEN` in the native **Desktop Settings** page (**Settings → Plugins → X Search** or inside the sidebar **Settings** tab).
 
 ---
 
@@ -345,9 +351,19 @@ Returns remaining API requests and countdown seconds until rate limit reset.
 
 ---
 
+## Security & Network Disclosures
+
+- **Outbound Network Access:** All API calls are read-only HTTPS requests sent exclusively to `https://api.x.com` (X API v2). No telemetry, analytics, or third-party endpoints are contacted.
+- **Credential Persistence:** `X_BEARER_TOKEN` (or `TWITTER_BEARER_TOKEN`) is stored in `~/.hermes/.env` (or your project `.env` / environment) and resolved via Hermes `secret_scope` so profile isolation is preserved.
+- **Configuration Reads:** The native Hermes plugin reads non-secret defaults (`default_max_results`, `default_sort_order`, `log_level`, `log_requests`) from `~/.hermes/config.yaml`.
+- **Redacted Activity Log:** Plugin logs are captured in a bounded in-memory ring buffer (last 200 entries) that redacts `Bearer` tokens and configured `X_BEARER_TOKEN` / `TWITTER_BEARER_TOKEN` values before storing or displaying entries in the Desktop UI.
+- **OAuth Module Scope:** `src/x_search/oauth.py` implements OAuth 2.1 / PKCE solely for the optional remote Streamable-HTTP/SSE MCP server (e.g., Google Gemini Spark). It is **unused** by the native Hermes plugin and local stdio MCP mode.
+
+---
+
 ## Testing & Quality
 
-Run the automated test suite (68 tests):
+Run the automated test suite:
 ```bash
 uv run pytest -v
 ```

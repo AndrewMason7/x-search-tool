@@ -50,6 +50,45 @@ const MODULE_ORDER = [
 
 const NAMED_IMPORT_RE = /^import\s*\{([\s\S]*?)\}\s*from\s*['"]([^'"]+)['"]\s*;?\s*$/gm
 
+const DISALLOWED_PATTERNS = [
+  {
+    label: 'default import',
+    re: /^\s*import\s+(?!\{)[\w$]+\s*(?:,|\bfrom\b)/m,
+  },
+  {
+    label: 'namespace import (`import * as`)',
+    re: /^\s*import\s*\*\s*as\s+/m,
+  },
+  {
+    label: 'side-effect import (`import "..."`)',
+    re: /^\s*import\s*['"][^'"]+['"]/m,
+  },
+  {
+    label: 'dynamic `import(...)`',
+    re: /\bimport\s*\(/,
+  },
+  {
+    label: 'forbidden global `eval(`',
+    re: /\beval\s*\(/,
+  },
+  {
+    label: 'forbidden global `new Function`',
+    re: /\bnew\s+Function\b/,
+  },
+  {
+    label: 'forbidden global `window.hermesDesktop`',
+    re: /\bwindow\.hermesDesktop\b/,
+  },
+]
+
+function validateSourceModule(relPath, raw) {
+  for (const { label, re } of DISALLOWED_PATTERNS) {
+    if (re.test(raw)) {
+      throw new Error(`Disallowed ${label} in desktop-src/${relPath}`)
+    }
+  }
+}
+
 function listAllSourceFiles(dir, prefix = '') {
   const found = []
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -81,6 +120,7 @@ function buildBundle() {
   for (const relPath of MODULE_ORDER) {
     const fullPath = path.join(SRC_ROOT, relPath)
     const raw = fs.readFileSync(fullPath, 'utf8')
+    validateSourceModule(relPath, raw)
 
     const body = raw
       .replace(NAMED_IMPORT_RE, (_match, specifiers, source) => {
@@ -99,6 +139,10 @@ function buildBundle() {
       })
       .replace(/^export\s+(?=(?:const|let|var|function|class)\b)/gm, '')
       .trim()
+
+    if (/^\s*import\b/m.test(body)) {
+      throw new Error(`Unrecognized import syntax in desktop-src/${relPath}`)
+    }
 
     sections.push(`// ── ${relPath} ───────────────────────────────────────────\n${body}`)
   }

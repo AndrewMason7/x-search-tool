@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -534,3 +536,123 @@ def test_non_string_and_counts_length_validation(
     with patch("x_search.hermes_tools._get_client", return_value=client):
         data = json.loads(fn(bad_args))
     assert data["code"] == expected_code
+
+
+def test_concurrent_multi_profile_leased_client_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent alternating multi-profile tokens keep leases, LRU, and quotas isolated."""
+    import asyncio
+
+    token_a = "profile_a_secret_token_1111"
+    token_b = "profile_b_secret_token_2222"
+    ephemeral_tokens = [f"profile_tmp_token_{i:02d}_9999" for i in range(10)]
+
+    tls = threading.local()
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+
+    def _scoped_get_secret(name: str) -> str | None:
+        if name == "X_BEARER_TOKEN":
+            return getattr(tls, "token", None)
+        return None
+
+    fake_secret_scope.get_secret = _scoped_get_secret  # type: ignore[attr-defined]
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+
+    class _ProfileSlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.005)
+            auth = request.headers.get("authorization", "")
+            if auth == f"Bearer {token_a}":
+                headers = {
+                    "x-rate-limit-limit": "180",
+                    "x-rate-limit-remaining": "111",
+                    "x-rate-limit-reset": "1890000001",
+                }
+                return httpx.Response(200, json=_ok_search_payload(1), headers=headers)
+            if auth == f"Bearer {token_b}":
+                headers = {
+                    "x-rate-limit-limit": "300",
+                    "x-rate-limit-remaining": "222",
+                    "x-rate-limit-reset": "1890000002",
+                }
+                return httpx.Response(200, json=_ok_search_payload(2), headers=headers)
+            headers = {
+                "x-rate-limit-limit": "90",
+                "x-rate-limit-remaining": "77",
+                "x-rate-limit-reset": "1890000003",
+            }
+            return httpx.Response(200, json=_ok_search_payload(3), headers=headers)
+
+    real_async_client = httpx.AsyncClient
+
+    def _patched_async_client(**kwargs: Any) -> httpx.AsyncClient:
+        return real_async_client(transport=_ProfileSlowTransport(), **kwargs)
+
+    def _worker(idx: int) -> list[tuple[str, dict[str, Any]]]:
+        results: list[tuple[str, dict[str, Any]]] = []
+        for step in range(10):
+            if (idx + step) % 5 == 0:
+                tok = ephemeral_tokens[(idx + step) % len(ephemeral_tokens)]
+                expected_count = 3
+            elif (idx + step) % 2 == 0:
+                tok = token_a
+                expected_count = 1
+            else:
+                tok = token_b
+                expected_count = 2
+            tls.token = tok
+            data = json.loads(hermes_tools.search_recent_posts({"query": f"mp-{idx}-{step}"}))
+            results.append((tok, data))
+            assert "error" not in data, f"Closed-client or unexpected error for {tok}: {data}"
+            assert data["result_count"] == expected_count
+        return results
+
+    with patch("x_search.client.httpx.AsyncClient", side_effect=_patched_async_client):
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            batches = list(pool.map(_worker, range(16)))
+
+        # Re-touch Profile A and Profile B so both are active in LRU
+        tls.token = token_a
+        res_a = json.loads(hermes_tools.search_recent_posts({"query": "final-a"}))
+        assert res_a["result_count"] == 1
+        client_a = hermes_tools._get_client()
+
+        tls.token = token_b
+        res_b = json.loads(hermes_tools.search_recent_posts({"query": "final-b"}))
+        assert res_b["result_count"] == 2
+        client_b = hermes_tools._get_client()
+
+        # Verify LRU cap and distinct client instances per profile
+        assert len(hermes_tools._client_leases) <= hermes_tools._MAX_CACHED_CLIENTS
+        assert client_a is not client_b
+        assert client_a.bearer_token == token_a
+        assert client_b.bearer_token == token_b
+
+        # Verify zero cross-profile rate-limit leakage
+        tls.token = token_a
+        rl_a = json.loads(hermes_tools.check_rate_limits({"endpoint": "search"}))
+        tls.token = token_b
+        rl_b = json.loads(hermes_tools.check_rate_limits({"endpoint": "search"}))
+
+    total_calls = sum(len(b) for b in batches)
+    assert total_calls == 160
+    assert rl_a["tracked"] is True
+    assert rl_a["limit"] == 180
+    assert rl_a["remaining"] == 111
+
+    assert rl_b["tracked"] is True
+    assert rl_b["limit"] == 300
+    assert rl_b["remaining"] == 222
+
+    shared_a = hermes_tools.get_shared_rate_limit_status(
+        hermes_tools.token_digest(token_a), "search"
+    )
+    shared_b = hermes_tools.get_shared_rate_limit_status(
+        hermes_tools.token_digest(token_b), "search"
+    )
+    assert (shared_a.limit, shared_a.remaining) == (180, 111)
+    assert (shared_b.limit, shared_b.remaining) == (300, 222)

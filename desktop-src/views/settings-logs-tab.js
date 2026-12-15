@@ -1,10 +1,13 @@
 import {
   Button,
   CopyButton,
+  ErrorState,
+  ListRow,
   LogView,
   SegmentedControl,
   Separator,
-  Switch,
+  ToggleRow,
+  errorPageText,
   haptic,
   host,
 } from '@hermes/plugin-sdk'
@@ -17,6 +20,7 @@ import {
   PLUGIN_ID,
   SORT_OPTIONS,
 } from '../config.js'
+import { useXStatus } from '../hooks/use-x-status.js'
 import { CredentialsCard } from '../components/credentials-card.js'
 
 export function SettingsAndLogsTab({
@@ -89,11 +93,32 @@ export function SettingsAndLogsTab({
   }, [loadLogs, logFilter])
 
   const persistPluginSettings = useCallback(async (values) => {
-    await host.request('plugins.manage', {
+    const targetProfile =
+      host.state &&
+      host.state.profile &&
+      typeof host.state.profile.get === 'function'
+        ? host.state.profile.get()
+        : null
+    const gatewayProfile =
+      host.state &&
+      host.state.gatewayProfile &&
+      typeof host.state.gatewayProfile.get === 'function'
+        ? host.state.gatewayProfile.get()
+        : null
+    const params = {
       action: 'settings',
       key: PLUGIN_ID,
       values,
-    })
+    }
+    if (
+      targetProfile &&
+      targetProfile !== gatewayProfile &&
+      typeof host.requestProfile === 'function'
+    ) {
+      await host.requestProfile(targetProfile, 'plugins.manage', params)
+      return
+    }
+    await host.request('plugins.manage', params)
   }, [])
 
   const handleSaveDefaults = useCallback(async () => {
@@ -171,50 +196,38 @@ export function SettingsAndLogsTab({
       }),
       jsxs('div', {
         className:
-          'flex min-w-0 flex-col gap-3 rounded-md border border-(--ui-stroke-secondary) p-3',
+          'flex min-w-0 flex-col gap-2 rounded-md border border-(--ui-stroke-secondary) p-3',
         children: [
           jsx('span', { className: 'text-sm font-semibold', children: 'Search Defaults' }),
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-end justify-between gap-3',
-            children: [
-              jsxs('div', {
-                className: 'flex min-w-0 flex-col gap-1',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Default sort order',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: defaultSort,
-                    onChange: setDefaultSort,
-                    options: SORT_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsxs('div', {
-                className: 'flex min-w-0 flex-col gap-1',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Posts per page',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: defaultMax,
-                    onChange: setDefaultMax,
-                    options: MAX_RESULTS_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsx(Button, {
-                size: 'sm',
-                variant: 'outline',
-                loading: savingDefaults,
-                onClick: () => void handleSaveDefaults(),
-                children: 'Save Defaults',
-              }),
-            ],
+          jsx(ListRow, {
+            title: 'Default sort order',
+            description: 'Ordering used for new X post searches.',
+            action: jsx(SegmentedControl, {
+              value: defaultSort,
+              onChange: setDefaultSort,
+              options: SORT_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx(ListRow, {
+            title: 'Posts per page',
+            description: 'Maximum posts fetched per query page.',
+            action: jsx(SegmentedControl, {
+              value: defaultMax,
+              onChange: setDefaultMax,
+              options: MAX_RESULTS_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx('div', {
+            className: 'flex justify-end pt-1',
+            children: jsx(Button, {
+              size: 'sm',
+              variant: 'outline',
+              loading: savingDefaults,
+              onClick: () => void handleSaveDefaults(),
+              children: 'Save Defaults',
+            }),
           }),
         ],
       }),
@@ -222,56 +235,36 @@ export function SettingsAndLogsTab({
         className:
           'flex min-w-0 flex-col gap-3 rounded-md border border-(--ui-stroke-secondary) p-3',
         children: [
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-center justify-between gap-2',
-            children: [
-              jsx('span', {
-                className: 'text-sm font-semibold',
-                children: 'Logging & Diagnostics',
-              }),
-              jsxs('div', {
-                className: 'flex items-center gap-2',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Log API requests',
-                  }),
-                  jsx(Switch, {
-                    checked: logRequests,
-                    disabled: savingLogging,
-                    onCheckedChange: (checked) =>
-                      void handleUpdateLogging(logLevel, Boolean(checked)),
-                  }),
-                ],
-              }),
-            ],
+          jsx('span', {
+            className: 'text-sm font-semibold',
+            children: 'Logging & Diagnostics',
           }),
-          jsxs('div', {
-            className: 'flex min-w-0 flex-wrap items-center justify-between gap-2',
-            children: [
-              jsxs('div', {
-                className: 'flex min-w-0 flex-wrap items-center gap-2',
-                children: [
-                  jsx('span', {
-                    className: 'text-xs text-(--ui-text-secondary)',
-                    children: 'Log level',
-                  }),
-                  jsx(SegmentedControl, {
-                    value: logLevel,
-                    onChange: (nextLvl) => void handleUpdateLogging(nextLvl, logRequests),
-                    options: LOG_LEVEL_OPTIONS,
-                    sizing: 'content',
-                  }),
-                ],
-              }),
-              jsx(Button, {
-                size: 'xs',
-                variant: 'outline',
-                loading: refreshingLimits,
-                onClick: onRefreshLimits,
-                children: 'Refresh Rate Limits',
-              }),
-            ],
+          jsx(ToggleRow, {
+            label: 'Log API requests',
+            description: 'Record X API v2 requests and rate-limit headers in diagnostics.',
+            checked: logRequests,
+            disabled: savingLogging,
+            onChange: (checked) =>
+              void handleUpdateLogging(logLevel, Boolean(checked)),
+          }),
+          jsx(ListRow, {
+            title: 'Log level',
+            action: jsx(SegmentedControl, {
+              value: logLevel,
+              onChange: (nextLvl) => void handleUpdateLogging(nextLvl, logRequests),
+              options: LOG_LEVEL_OPTIONS,
+              sizing: 'content',
+            }),
+          }),
+          jsx('div', {
+            className: 'flex justify-end',
+            children: jsx(Button, {
+              size: 'xs',
+              variant: 'outline',
+              loading: refreshingLimits,
+              onClick: onRefreshLimits,
+              children: 'Refresh Rate Limits',
+            }),
           }),
           jsx(Separator, {}),
           jsxs('div', {
@@ -316,5 +309,33 @@ export function SettingsAndLogsTab({
         ],
       }),
     ],
+  })
+}
+
+export function XSearchSettingsPage({ ctx }) {
+  const xStatus = useXStatus(ctx)
+
+  if (xStatus.statusError) {
+    const friendly = errorPageText(xStatus.statusError)
+    return jsx(ErrorState, {
+      title: 'Unable to load X Search settings',
+      description: friendly || xStatus.statusError,
+      children: jsx(Button, {
+        size: 'sm',
+        variant: 'outline',
+        onClick: () => void xStatus.loadStatus(),
+        children: 'Retry',
+      }),
+    })
+  }
+
+  return jsx(SettingsAndLogsTab, {
+    ctx,
+    status: xStatus.status,
+    onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
+    onOpenExternal: xStatus.openExternal,
+    onOpenGlobalSettings: null,
+    onRefreshLimits: () => void xStatus.refreshRateLimits(),
+    refreshingLimits: xStatus.refreshingLimits,
   })
 }

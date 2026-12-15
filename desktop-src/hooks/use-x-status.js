@@ -1,15 +1,28 @@
-import { haptic, host, pluginSettingsHref } from '@hermes/plugin-sdk'
+import {
+  gatewayActivationEpoch,
+  haptic,
+  host,
+  pluginSettingsHref,
+  useQuery,
+  useQueryClient,
+  useValue,
+} from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AGENT_SETTINGS_PATH, ALLOWED_EXTERNAL_HOSTS } from '../config.js'
+import { ALLOWED_EXTERNAL_HOSTS, PLUGIN_ID } from '../config.js'
 
 export function useXStatus(ctx, { onDefaultSort } = {}) {
-  const [status, setStatus] = useState(null)
-  const [statusError, setStatusError] = useState(null)
+  const queryClient = useQueryClient()
+  const profile = useValue(host.state.profile)
+  const connectionId = useValue(host.state.connectionId)
+  const statusQueryKey = [PLUGIN_ID, 'status', connectionId ?? null, profile ?? null]
+
   const [refreshingLimits, setRefreshingLimits] = useState(false)
   const [restartingGateway, setRestartingGateway] = useState(false)
 
   const isMountedRef = useRef(true)
-  const statusSeqRef = useRef(0)
+  const resetSortOnNextRef = useRef(false)
+  const onDefaultSortRef = useRef(onDefaultSort)
+  onDefaultSortRef.current = onDefaultSort
 
   useEffect(() => {
     isMountedRef.current = true
@@ -18,47 +31,71 @@ export function useXStatus(ctx, { onDefaultSort } = {}) {
     }
   }, [])
 
+  const statusQuery = useQuery({
+    queryKey: statusQueryKey,
+    queryFn: async () => {
+      const epoch = gatewayActivationEpoch()
+      const res = await ctx.rest('/status')
+      if (epoch !== gatewayActivationEpoch()) {
+        throw new Error('Gateway profile changed during status request')
+      }
+      return res
+    },
+    retry: false,
+    staleTime: 10_000,
+  })
+
+  const status = statusQuery.data ?? null
+  const statusError = statusQuery.error
+    ? statusQuery.error instanceof Error
+      ? statusQuery.error.message
+      : String(statusQuery.error)
+    : null
+
+  useEffect(() => {
+    const defaultSort =
+      status && status.settings && status.settings.default_sort_order
+    if (defaultSort && onDefaultSortRef.current) {
+      const resetSortOverride = resetSortOnNextRef.current
+      resetSortOnNextRef.current = false
+      onDefaultSortRef.current(defaultSort, { resetSortOverride })
+    }
+  }, [status])
+
   const loadStatus = useCallback(
     async ({ resetSortOverride = false } = {}) => {
-      const seq = ++statusSeqRef.current
-      try {
-        const res = await ctx.rest('/status')
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(res)
-        setStatusError(null)
-        if (onDefaultSort && res && res.settings && res.settings.default_sort_order) {
-          onDefaultSort(res.settings.default_sort_order, { resetSortOverride })
-        }
-      } catch (err) {
-        if (!isMountedRef.current || seq !== statusSeqRef.current) return
-        setStatus(null)
-        setStatusError(err instanceof Error ? err.message : String(err))
+      if (resetSortOverride) {
+        resetSortOnNextRef.current = true
       }
+      await queryClient.invalidateQueries({ queryKey: [PLUGIN_ID, 'status'] })
     },
-    [ctx, onDefaultSort],
+    [queryClient],
   )
 
   useEffect(() => {
-    void loadStatus()
     return ctx.onEvent('plugin.x-search.settings.changed', () => {
-      void loadStatus({ resetSortOverride: true })
+      resetSortOnNextRef.current = true
+      void queryClient.invalidateQueries({ queryKey: [PLUGIN_ID, 'status'] })
     })
-  }, [ctx, loadStatus])
+  }, [ctx, queryClient])
 
   const refreshRateLimits = useCallback(async () => {
+    const epoch = gatewayActivationEpoch()
     setRefreshingLimits(true)
     try {
       const res = await ctx.rest('/rate-limits')
-      if (!isMountedRef.current) return
+      if (!isMountedRef.current || epoch !== gatewayActivationEpoch()) return
       if (res && res.ok && res.rate_limits) {
-        setStatus((prev) => (prev ? { ...prev, rate_limits: res.rate_limits } : prev))
+        queryClient.setQueryData(statusQueryKey, (prev) =>
+          prev ? { ...prev, rate_limits: res.rate_limits } : prev,
+        )
       }
     } catch (err) {
       host.notifyError(err, 'Failed to refresh X API rate limits')
     } finally {
       if (isMountedRef.current) setRefreshingLimits(false)
     }
-  }, [ctx])
+  }, [ctx, queryClient, statusQueryKey])
 
   const restartGateway = useCallback(async () => {
     haptic('tap')
@@ -131,7 +168,7 @@ export function useXStatus(ctx, { onDefaultSort } = {}) {
 
   const openAgentSettings = useCallback(() => {
     haptic('tap')
-    host.navigate(AGENT_SETTINGS_PATH || pluginSettingsHref())
+    host.navigate(pluginSettingsHref(PLUGIN_ID))
   }, [])
 
   const openPluginsPage = useCallback(() => {

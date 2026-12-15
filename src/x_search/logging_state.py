@@ -41,7 +41,15 @@ def _redact_secrets(text: str) -> str:
             val = (get_secret(env_name) or "").strip()
             if val and len(val) >= 6 and val in cleaned:
                 cleaned = cleaned.replace(val, "[REDACTED]")
-    except ImportError:
+    except Exception:
+        pass
+    try:
+        from agent.redact import redact_sensitive_text
+
+        redacted = redact_sensitive_text(cleaned, force=True)
+        if isinstance(redacted, str):
+            cleaned = redacted
+    except Exception:
         pass
     return cleaned
 
