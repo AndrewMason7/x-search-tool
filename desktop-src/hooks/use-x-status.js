@@ -17,7 +17,6 @@ export function useXStatus(ctx, { onDefaultSort } = {}) {
   const statusQueryKey = [PLUGIN_ID, 'status', connectionId ?? null, profile ?? null]
 
   const [refreshingLimits, setRefreshingLimits] = useState(false)
-  const [restartingGateway, setRestartingGateway] = useState(false)
 
   const isMountedRef = useRef(true)
   const resetSortOnNextRef = useRef(false)
@@ -97,21 +96,6 @@ export function useXStatus(ctx, { onDefaultSort } = {}) {
     }
   }, [ctx, queryClient, statusQueryKey])
 
-  const restartGateway = useCallback(async () => {
-    haptic('tap')
-    setRestartingGateway(true)
-    try {
-      await host.restartGateway()
-      if (isMountedRef.current) {
-        await loadStatus()
-      }
-    } catch (err) {
-      host.notifyError(err, 'Failed to restart Hermes gateway')
-    } finally {
-      if (isMountedRef.current) setRestartingGateway(false)
-    }
-  }, [loadStatus])
-
   const openExternal = useCallback(
     async (url) => {
       if (!url) return
@@ -184,10 +168,8 @@ export function useXStatus(ctx, { onDefaultSort } = {}) {
     status,
     statusError,
     refreshingLimits,
-    restartingGateway,
     loadStatus,
     refreshRateLimits,
-    restartGateway,
     openExternal,
     sendToComposer,
     openAgentSettings,

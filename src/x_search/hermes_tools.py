@@ -7,7 +7,6 @@ import concurrent.futures
 import hashlib
 import json
 import logging
-import os
 import threading
 import time
 from collections import OrderedDict
@@ -146,10 +145,13 @@ _active_runner: _AsyncRunner | None = None
 _rate_limit_lock = threading.Lock()
 _rate_limit_snapshots: OrderedDict[str, dict[str, RateLimitStatus]] = OrderedDict()
 
+_MAX_PROFILES = 32
 _DEFAULT_MAX_RESULTS = 10
 _DEFAULT_SORT_ORDER = "recency"
 _ALLOWED_SORT_ORDERS = {"recency", "relevancy"}
-_config_getter: Callable[..., Any] | None = None
+_config_lock = threading.Lock()
+_config_getters: OrderedDict[str, Callable[..., Any]] = OrderedDict()
+_defaults_by_profile: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 
 def token_digest(token: str) -> str:
@@ -157,14 +159,53 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def set_config_getter(getter: Callable[..., Any] | None) -> None:
-    """Register or clear the live Hermes plugin config getter callback."""
-    global _config_getter
-    _config_getter = getter if callable(getter) else None
+def _resolve_profile_key(profile_key: str | None) -> str:
+    if isinstance(profile_key, str) and profile_key.strip():
+        return profile_key.strip()
+    return logging_state.current_profile_key()
 
 
-def _read_live_config(key: str, default: Any) -> Any:
-    getter = _config_getter
+def set_config_getter(
+    getter: Callable[..., Any] | None,
+    *,
+    profile_key: str | None = None,
+) -> None:
+    """Register or clear the live Hermes plugin config getter for the active profile."""
+    key = _resolve_profile_key(profile_key)
+    with _config_lock:
+        if callable(getter):
+            _config_getters[key] = getter
+            _config_getters.move_to_end(key)
+            while len(_config_getters) > _MAX_PROFILES:
+                _config_getters.popitem(last=False)
+        else:
+            _config_getters.pop(key, None)
+
+
+def _get_config_getter(profile_key: str | None = None) -> Callable[..., Any] | None:
+    key = _resolve_profile_key(profile_key)
+    with _config_lock:
+        getter = _config_getters.get(key)
+        if getter is not None:
+            _config_getters.move_to_end(key)
+        return getter
+
+
+def _get_profile_defaults(profile_key: str | None = None) -> dict[str, Any]:
+    key = _resolve_profile_key(profile_key)
+    with _config_lock:
+        cfg = _defaults_by_profile.get(key)
+        if cfg is None:
+            return {
+                "default_max_results": _DEFAULT_MAX_RESULTS,
+                "default_sort_order": _DEFAULT_SORT_ORDER,
+            }
+        _defaults_by_profile.move_to_end(key)
+        return dict(cfg)
+
+
+def _read_live_config(key: str, default: Any, *, profile_key: str | None = None) -> Any:
+    getter = _get_config_getter(profile_key)
     if not callable(getter):
         return default
     try:
@@ -179,54 +220,74 @@ def _read_live_config(key: str, default: Any) -> Any:
         return default
 
 
-def _get_default_max_results() -> int:
-    val = _read_live_config("default_max_results", _DEFAULT_MAX_RESULTS)
+def _get_default_max_results(*, profile_key: str | None = None) -> int:
+    fallback = _get_profile_defaults(profile_key)["default_max_results"]
+    val = _read_live_config("default_max_results", fallback, profile_key=profile_key)
     if isinstance(val, int) and not isinstance(val, bool) and 10 <= val <= 100:
         return val
-    return _DEFAULT_MAX_RESULTS
+    return fallback
 
 
-def _get_default_sort_order() -> str:
-    val = _read_live_config("default_sort_order", _DEFAULT_SORT_ORDER)
+def _get_default_sort_order(*, profile_key: str | None = None) -> str:
+    fallback = _get_profile_defaults(profile_key)["default_sort_order"]
+    val = _read_live_config("default_sort_order", fallback, profile_key=profile_key)
     if isinstance(val, str) and val in _ALLOWED_SORT_ORDERS:
         return val
-    return _DEFAULT_SORT_ORDER
+    return fallback
 
 
-def _refresh_live_logging_config() -> None:
-    if _config_getter is None:
+def _refresh_live_logging_config(*, profile_key: str | None = None) -> None:
+    key = _resolve_profile_key(profile_key)
+    if _get_config_getter(key) is None:
         return
-    current = logging_state.get_logging_config()
-    raw_level = _read_live_config("log_level", current["log_level"])
-    raw_requests = _read_live_config("log_requests", current["log_requests"])
+    current = logging_state.get_logging_config(profile_key=key)
+    raw_level = _read_live_config("log_level", current["log_level"], profile_key=key)
+    raw_requests = _read_live_config("log_requests", current["log_requests"], profile_key=key)
     new_level = raw_level if isinstance(raw_level, str) else None
     new_requests = raw_requests if isinstance(raw_requests, bool) else None
     if (new_level and new_level.strip().upper() != current["log_level"]) or (
         new_requests is not None and new_requests != current["log_requests"]
     ):
-        logging_state.apply_logging_config(log_level=new_level, log_requests=new_requests)
+        logging_state.apply_logging_config(
+            log_level=new_level,
+            log_requests=new_requests,
+            profile_key=key,
+        )
 
 
 def configure_defaults(
     *,
     default_max_results: int | None = None,
     default_sort_order: str | None = None,
+    profile_key: str | None = None,
 ) -> None:
-    """Apply validated plugin settings from Hermes config."""
-    global _DEFAULT_MAX_RESULTS, _DEFAULT_SORT_ORDER
-    if isinstance(default_max_results, int) and not isinstance(default_max_results, bool):
-        if 10 <= default_max_results <= 100:
-            _DEFAULT_MAX_RESULTS = default_max_results
-    if isinstance(default_sort_order, str) and default_sort_order in _ALLOWED_SORT_ORDERS:
-        _DEFAULT_SORT_ORDER = default_sort_order
+    """Apply validated plugin settings for the active profile."""
+    key = _resolve_profile_key(profile_key)
+    with _config_lock:
+        cfg = _defaults_by_profile.get(key)
+        if cfg is None:
+            cfg = {
+                "default_max_results": _DEFAULT_MAX_RESULTS,
+                "default_sort_order": _DEFAULT_SORT_ORDER,
+            }
+            _defaults_by_profile[key] = cfg
+        else:
+            _defaults_by_profile.move_to_end(key)
+        if isinstance(default_max_results, int) and not isinstance(default_max_results, bool):
+            if 10 <= default_max_results <= 100:
+                cfg["default_max_results"] = default_max_results
+        if isinstance(default_sort_order, str) and default_sort_order in _ALLOWED_SORT_ORDERS:
+            cfg["default_sort_order"] = default_sort_order
+        while len(_defaults_by_profile) > _MAX_PROFILES:
+            _defaults_by_profile.popitem(last=False)
 
 
 def _resolve_secret(name: str) -> str:
-    """Resolve a secret via Hermes secret_scope; never bypass profile isolation."""
+    """Resolve a secret strictly via Hermes secret_scope; fail closed if unavailable."""
     try:
         from agent.secret_scope import get_secret
     except ImportError:
-        return (os.getenv(name) or "").strip()
+        return ""
     return (get_secret(name) or "").strip()
 
 
@@ -331,7 +392,11 @@ def _get_or_create_client_lease(*, acquire: bool) -> tuple[XClient, _ClientLease
         if lease is not None:
             _client_leases.move_to_end(digest)
         else:
-            client = XClient(bearer_token=token, user_agent=_resolve_user_agent())
+            client = XClient(
+                bearer_token=token,
+                user_agent=_resolve_user_agent(),
+                allow_env_fallback=False,
+            )
             lease = _ClientLease(client)
             _client_leases[digest] = lease
             while len(_client_leases) > _MAX_CACHED_CLIENTS:
@@ -391,8 +456,8 @@ def reset_clients() -> None:
 
 
 def reset_runtime() -> None:
-    """Reset cached clients, runner, rate-limit snapshots, and defaults."""
-    global _active_runner, _DEFAULT_MAX_RESULTS, _DEFAULT_SORT_ORDER, _config_getter
+    """Reset cached clients, runner, rate-limit snapshots, and profile-scoped defaults."""
+    global _active_runner
     reset_clients()
 
     with _runner_lock:
@@ -409,9 +474,9 @@ def reset_runtime() -> None:
     with _rate_limit_lock:
         _rate_limit_snapshots.clear()
 
-    _DEFAULT_MAX_RESULTS = 10
-    _DEFAULT_SORT_ORDER = "recency"
-    _config_getter = None
+    with _config_lock:
+        _defaults_by_profile.clear()
+        _config_getters.clear()
 
 
 def _serialize_post(post: Post) -> dict[str, Any]:

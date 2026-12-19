@@ -367,7 +367,6 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
   const statusQueryKey = [PLUGIN_ID, 'status', connectionId ?? null, profile ?? null]
 
   const [refreshingLimits, setRefreshingLimits] = useState(false)
-  const [restartingGateway, setRestartingGateway] = useState(false)
 
   const isMountedRef = useRef(true)
   const resetSortOnNextRef = useRef(false)
@@ -447,21 +446,6 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
     }
   }, [ctx, queryClient, statusQueryKey])
 
-  const restartGateway = useCallback(async () => {
-    haptic('tap')
-    setRestartingGateway(true)
-    try {
-      await host.restartGateway()
-      if (isMountedRef.current) {
-        await loadStatus()
-      }
-    } catch (err) {
-      host.notifyError(err, 'Failed to restart Hermes gateway')
-    } finally {
-      if (isMountedRef.current) setRestartingGateway(false)
-    }
-  }, [loadStatus])
-
   const openExternal = useCallback(
     async (url) => {
       if (!url) return
@@ -534,10 +518,8 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
     status,
     statusError,
     refreshingLimits,
-    restartingGateway,
     loadStatus,
     refreshRateLimits,
-    restartGateway,
     openExternal,
     sendToComposer,
     openAgentSettings,
@@ -2008,30 +1990,30 @@ function SettingsAndLogsTab({
 
   const handleUpdateLogging = useCallback(
     async (nextLevel, nextRequests) => {
+      const prevLevel = logLevel
+      const prevRequests = logRequests
       setLogLevel(nextLevel)
       setLogRequests(nextRequests)
       setSavingLogging(true)
       try {
+        await persistPluginSettings({
+          log_level: nextLevel,
+          log_requests: nextRequests,
+        })
         await ctx.rest('/logging', {
           method: 'POST',
           body: { log_level: nextLevel, log_requests: nextRequests },
         })
-        try {
-          await persistPluginSettings({
-            log_level: nextLevel,
-            log_requests: nextRequests,
-          })
-        } catch {
-          // Runtime logging already updated even if config persistence is unavailable.
-        }
         await loadLogs(logFilter)
       } catch (err) {
-        host.notifyError(err, 'Failed to update logging configuration')
+        setLogLevel(prevLevel)
+        setLogRequests(prevRequests)
+        host.notifyError(err, 'Failed to persist logging configuration')
       } finally {
         setSavingLogging(false)
       }
     },
-    [ctx, loadLogs, logFilter, persistPluginSettings],
+    [ctx, loadLogs, logFilter, logLevel, logRequests, persistPluginSettings],
   )
 
   const handleClearLogs = useCallback(async () => {
@@ -2292,7 +2274,7 @@ function XSearchWorkspace({ ctx }) {
               ? 'X Search backend not mounted (404)'
               : 'X Search backend error'
             const errorDescription = isNotMounted
-              ? `${rawError} — Restart the local Hermes gateway so /api/plugins/x-search/ mounts, or if connected to a remote SSH host, install & enable x-search on that remote host too.`
+              ? `${rawError}. To mount /api/plugins/x-search/, restart the Hermes gateway from your terminal when it is safe for other active sessions on a shared gateway. If connected to a remote SSH host, install and enable x-search on that host first.`
               : friendly || rawError
 
             return jsx(ScrollArea, {
@@ -2303,26 +2285,42 @@ function XSearchWorkspace({ ctx }) {
                   title: errorTitle,
                   description: errorDescription,
                   children: jsxs('div', {
-                    className: 'flex flex-wrap items-center gap-2',
+                    className: 'flex w-full min-w-0 flex-col gap-2',
                     children: [
-                      jsx(Button, {
-                        size: 'sm',
-                        loading: xStatus.restartingGateway,
-                        onClick: () => void xStatus.restartGateway(),
-                        children: 'Restart Gateway',
-                      }),
-                      jsx(Button, {
-                        size: 'sm',
-                        variant: 'outline',
-                        disabled: xStatus.restartingGateway,
-                        onClick: () => void xStatus.loadStatus(),
-                        children: 'Retry',
-                      }),
-                      jsx(Button, {
-                        size: 'sm',
-                        variant: 'ghost',
-                        onClick: xStatus.openPluginsPage,
-                        children: 'Open Plugins',
+                      isNotMounted
+                        ? jsxs('div', {
+                            className:
+                              'flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-(--ui-stroke-secondary) p-3',
+                            children: [
+                              jsx('code', {
+                                className: 'min-w-0 text-xs font-mono',
+                                style: { overflowWrap: 'anywhere' },
+                                children: 'hermes gateway restart',
+                              }),
+                              jsx(CopyButton, {
+                                text: 'hermes gateway restart',
+                                label: 'Copy Command',
+                                buttonSize: 'xs',
+                              }),
+                            ],
+                          })
+                        : null,
+                      jsxs('div', {
+                        className: 'flex flex-wrap items-center gap-2',
+                        children: [
+                          jsx(Button, {
+                            size: 'sm',
+                            variant: 'outline',
+                            onClick: () => void xStatus.loadStatus(),
+                            children: 'Retry',
+                          }),
+                          jsx(Button, {
+                            size: 'sm',
+                            variant: 'ghost',
+                            onClick: xStatus.openPluginsPage,
+                            children: 'Open Plugins',
+                          }),
+                        ],
                       }),
                     ],
                   }),

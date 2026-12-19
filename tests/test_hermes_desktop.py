@@ -37,14 +37,42 @@ from x_search.models import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _install_secret_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    home: str = "/tmp/hermes-profile-default",
+    env_backed: bool = True,
+) -> dict[str, str]:
+    """Install a fake agent.secret_scope module for isolated unit tests."""
+    store: dict[str, str] = {}
+    state: dict[str, str | None] = {"home": home}
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+
+    def _get_secret(name: str) -> str | None:
+        if name in store:
+            return store[name]
+        return os.environ.get(name) if env_backed else None
+
+    fake_secret_scope.get_secret = _get_secret  # type: ignore[attr-defined]
+    fake_secret_scope.current_secret_scope_home = lambda: state["home"]  # type: ignore[attr-defined]
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+    return store
+
+
 @pytest.fixture(autouse=True)
 async def _reset_desktop(monkeypatch: pytest.MonkeyPatch) -> Any:
     await desktop_api.reset_desktop_client()
     hermes_tools.reset_runtime()
+    logging_state.reset_all_state()
+    _install_secret_scope(monkeypatch)
     monkeypatch.setenv("X_BEARER_TOKEN", "desktop_test_token")
     yield
     await desktop_api.reset_desktop_client()
     hermes_tools.reset_runtime()
+    logging_state.reset_all_state()
 
 
 def test_dashboard_manifest_is_valid() -> None:
@@ -1098,3 +1126,101 @@ def test_build_desktop_plugin_rejects_forbidden_constructs(
     assert proc.returncode != 0, f"Bundler unexpectedly accepted: {bad_snippet!r}"
     assert "Disallowed" in proc.stderr
     assert expected_label in proc.stderr
+
+
+def test_desktop_plugin_replaces_gateway_restart_with_instructions() -> None:
+    """Verify desktop plugin never restarts the shared gateway and fails closed on logging save."""
+    bundle = (REPO_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
+    assert "host.restartGateway" not in bundle
+    assert "restartGateway" not in bundle
+    assert "Restart Gateway" not in bundle
+    assert "hermes gateway restart" in bundle
+    assert "CopyButton" in bundle
+
+    settings_src = (REPO_ROOT / "desktop-src" / "views" / "settings-logs-tab.js").read_text(
+        encoding="utf-8"
+    )
+    persist_idx = settings_src.index("await persistPluginSettings(")
+    rest_idx = settings_src.index("await ctx.rest('/logging'")
+    assert persist_idx < rest_idx
+    assert "setLogLevel(prevLevel)" in settings_src
+    assert "setLogRequests(prevRequests)" in settings_src
+
+
+def test_logging_state_isolated_by_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Activity logs, log_level, log_requests, and clear_log_entries stay isolated per profile."""
+    import logging
+
+    active_home = {"value": "/tmp/hermes-profile-alpha"}
+    active_secrets = {"/tmp/hermes-profile-alpha": "alpha_tok_123456"}
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    fake_secret_scope.current_secret_scope_home = lambda: active_home["value"]  # type: ignore[attr-defined]
+    fake_secret_scope.get_secret = (  # type: ignore[attr-defined]
+        lambda name: active_secrets.get(active_home["value"]) if name == "X_BEARER_TOKEN" else None
+    )
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+
+    logging_state.reset_all_state()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+    logging.getLogger("x_search.test").debug("alpha debug event")
+    logging_state.record_activity("INFO", "alpha search token=alpha_tok_123456")
+
+    # Switch to Profile B with stricter level and request logging disabled
+    active_home["value"] = "/tmp/hermes-profile-beta"
+    logging_state.apply_logging_config(log_level="WARNING", log_requests=False)
+    assert logging_state.get_log_entries() == []
+    logging_state.record_activity("INFO", "beta suppressed info")
+    logging_state.record_activity("WARNING", "beta warning event")
+
+    beta_entries = logging_state.get_log_entries()
+    assert len(beta_entries) == 1
+    assert "beta warning event" in beta_entries[0]["message"]
+    assert all("alpha" not in e["message"] for e in beta_entries)
+
+    # Clearing Profile B must not clear Profile A
+    logging_state.clear_log_entries()
+    assert logging_state.get_log_entries() == []
+
+    active_home["value"] = "/tmp/hermes-profile-alpha"
+    assert logging_state.get_logging_config() == {"log_level": "DEBUG", "log_requests": True}
+    alpha_entries = logging_state.get_log_entries()
+    alpha_text = "\n".join(e["message"] for e in alpha_entries)
+    assert "alpha debug event" in alpha_text
+    assert "alpha_tok_123456" not in alpha_text
+    assert "[REDACTED]" in alpha_text
+    assert "beta" not in alpha_text
+
+
+@pytest.mark.asyncio
+async def test_save_credentials_fails_closed_when_persistence_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """save_credentials must fail closed instead of writing X_BEARER_TOKEN to os.environ."""
+    monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
+
+    # 1. Missing hermes_cli.config.save_env_value_secure
+    fake_cli = types.ModuleType("hermes_cli")
+    fake_cfg = types.ModuleType("hermes_cli.config")
+    fake_cli.config = fake_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake_cfg)
+
+    res_missing = await desktop_api.save_credentials(
+        {"bearer_token": "should_not_leak_to_env_123", "verify": False}
+    )
+    assert res_missing["ok"] is False
+    assert res_missing["code"] == "persistence_unavailable"
+    assert "X_BEARER_TOKEN" not in os.environ
+
+    # 2. save_env_value_secure returns success=False
+    fake_cfg.save_env_value_secure = lambda _k, _v: {"success": False, "error": "read-only"}  # type: ignore[attr-defined]
+    res_rejected = await desktop_api.save_credentials(
+        {"bearer_token": "should_not_leak_to_env_456", "verify": False}
+    )
+    assert res_rejected["ok"] is False
+    assert res_rejected["code"] == "persistence_unavailable"
+    assert "read-only" in res_rejected["error"]
+    assert "X_BEARER_TOKEN" not in os.environ

@@ -1,13 +1,13 @@
-"""Thread-safe redacted ring-buffer activity log and logging config for x-search."""
+"""Profile-isolated, thread-safe redacted ring-buffer activity log and logging config."""
 
 from __future__ import annotations
 
 import logging
-import os
 import re
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 _ALLOWED_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -18,22 +18,92 @@ _LEVEL_RANK = {
     "ERROR": logging.ERROR,
 }
 
+_MAX_PROFILES = 32
+_MAX_ENTRIES_PER_PROFILE = 200
+_DEFAULT_PROFILE_KEY = "default"
+_DEFAULT_LOG_LEVEL = "INFO"
+_DEFAULT_LOG_REQUESTS = True
+
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)([^\s\"']+)", re.IGNORECASE)
 
 _state_lock = threading.Lock()
-_log_level: str = "INFO"
-_log_requests: bool = True
-_entries: deque[dict[str, Any]] = deque(maxlen=200)
+_entries_by_profile: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+_config_by_profile: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _handler_installed = False
 
 
+def _canonical_path(raw: str | Path) -> str:
+    return str(Path(raw).expanduser().resolve())
+
+
+def current_profile_key() -> str:
+    """Resolve the active Hermes profile key without falling back to launch-profile secrets."""
+    try:
+        from agent.secret_scope import current_secret_scope_home
+
+        scoped_home = current_secret_scope_home()
+        if isinstance(scoped_home, str) and scoped_home.strip():
+            return _canonical_path(scoped_home.strip())
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+
+    try:
+        from hermes_constants import get_hermes_home_override
+
+        override = get_hermes_home_override()
+        if isinstance(override, str) and override.strip():
+            return _canonical_path(override.strip())
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+
+    try:
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        if home is not None and str(home).strip():
+            return _canonical_path(home)
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+
+    return _DEFAULT_PROFILE_KEY
+
+
+def _resolve_key(profile_key: str | None) -> str:
+    if isinstance(profile_key, str) and profile_key.strip():
+        return profile_key.strip()
+    return current_profile_key()
+
+
+def _get_or_create_config_unlocked(key: str) -> dict[str, Any]:
+    cfg = _config_by_profile.get(key)
+    if cfg is not None:
+        _config_by_profile.move_to_end(key)
+        return cfg
+    cfg = {
+        "log_level": _DEFAULT_LOG_LEVEL,
+        "log_requests": _DEFAULT_LOG_REQUESTS,
+    }
+    _config_by_profile[key] = cfg
+    while len(_config_by_profile) > _MAX_PROFILES:
+        _config_by_profile.popitem(last=False)
+    return cfg
+
+
+def _get_or_create_entries_unlocked(key: str) -> deque[dict[str, Any]]:
+    bucket = _entries_by_profile.get(key)
+    if bucket is not None:
+        _entries_by_profile.move_to_end(key)
+        return bucket
+    bucket = deque(maxlen=_MAX_ENTRIES_PER_PROFILE)
+    _entries_by_profile[key] = bucket
+    while len(_entries_by_profile) > _MAX_PROFILES:
+        _entries_by_profile.popitem(last=False)
+    return bucket
+
+
 def _redact_secrets(text: str) -> str:
-    """Mask any configured X bearer tokens or Authorization Bearer strings."""
+    """Mask Authorization Bearer strings and scoped X bearer tokens (never reads os.environ)."""
     cleaned = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
-    for env_name in ("X_BEARER_TOKEN", "TWITTER_BEARER_TOKEN"):
-        val = (os.getenv(env_name) or "").strip()
-        if val and len(val) >= 6 and val in cleaned:
-            cleaned = cleaned.replace(val, "[REDACTED]")
     try:
         from agent.secret_scope import get_secret
 
@@ -42,6 +112,7 @@ def _redact_secrets(text: str) -> str:
             if val and len(val) >= 6 and val in cleaned:
                 cleaned = cleaned.replace(val, "[REDACTED]")
     except Exception:
+        # Never fall back to os.environ and never break log emission when no scope is bound.
         pass
     try:
         from agent.redact import redact_sensitive_text
@@ -55,9 +126,16 @@ def _redact_secrets(text: str) -> str:
 
 
 class _RingBufferHandler(logging.Handler):
-    """Captures x_search logger records into a bounded, secret-redacted ring buffer."""
+    """Captures x_search logger records into profile-isolated, redacted ring buffers."""
 
     def emit(self, record: logging.LogRecord) -> None:
+        explicit_key = getattr(record, "_x_search_profile_key", None)
+        key = _resolve_key(explicit_key if isinstance(explicit_key, str) else None)
+        with _state_lock:
+            cfg = _config_by_profile.get(key)
+            min_level = cfg["log_level"] if cfg is not None else _DEFAULT_LOG_LEVEL
+            if record.levelno < _LEVEL_RANK.get(min_level, logging.INFO):
+                return
         try:
             msg = self.format(record)
         except Exception:
@@ -70,7 +148,7 @@ class _RingBufferHandler(logging.Handler):
             "message": safe_msg,
         }
         with _state_lock:
-            _entries.append(entry)
+            _get_or_create_entries_unlocked(key).append(entry)
 
 
 _ring_handler = _RingBufferHandler()
@@ -78,12 +156,13 @@ _ring_handler.setFormatter(logging.Formatter("%(message)s"))
 
 
 def ensure_ring_handler() -> None:
-    """Attach the ring-buffer handler idempotently to the x_search package logger."""
+    """Attach the ring-buffer handler idempotently without per-profile logger mutation."""
     global _handler_installed
     pkg_logger = logging.getLogger("x_search")
     with _state_lock:
         if not _handler_installed or _ring_handler not in pkg_logger.handlers:
             pkg_logger.addHandler(_ring_handler)
+            pkg_logger.setLevel(logging.DEBUG)
             _handler_installed = True
 
 
@@ -91,61 +170,82 @@ def apply_logging_config(
     *,
     log_level: str | None = None,
     log_requests: bool | None = None,
+    profile_key: str | None = None,
 ) -> dict[str, Any]:
-    """Validate and apply x-search logging level and request-logging flag."""
-    global _log_level, _log_requests
+    """Validate and apply logging level and request-logging toggle for one profile."""
     ensure_ring_handler()
+    key = _resolve_key(profile_key)
 
     with _state_lock:
+        cfg = _get_or_create_config_unlocked(key)
         if isinstance(log_level, str):
             upper = log_level.strip().upper()
             if upper in _LEVEL_RANK:
-                _log_level = upper
+                cfg["log_level"] = upper
         if isinstance(log_requests, bool):
-            _log_requests = log_requests
-
-        target_level = _log_level
-        target_requests = _log_requests
-
-    logging.getLogger("x_search").setLevel(_LEVEL_RANK[target_level])
-    return {"log_level": target_level, "log_requests": target_requests}
+            cfg["log_requests"] = log_requests
+        return {"log_level": cfg["log_level"], "log_requests": cfg["log_requests"]}
 
 
-def get_logging_config() -> dict[str, Any]:
-    """Return the active logging configuration."""
+def get_logging_config(*, profile_key: str | None = None) -> dict[str, Any]:
+    """Return the active profile's logging configuration."""
+    key = _resolve_key(profile_key)
     with _state_lock:
-        return {"log_level": _log_level, "log_requests": _log_requests}
+        cfg = _config_by_profile.get(key)
+        if cfg is None:
+            return {
+                "log_level": _DEFAULT_LOG_LEVEL,
+                "log_requests": _DEFAULT_LOG_REQUESTS,
+            }
+        return {"log_level": cfg["log_level"], "log_requests": cfg["log_requests"]}
 
 
-def is_request_logging_enabled() -> bool:
-    """Return whether API request activity logging is enabled."""
-    with _state_lock:
-        return _log_requests
+def is_request_logging_enabled(*, profile_key: str | None = None) -> bool:
+    """Return whether API request activity logging is enabled for the active profile."""
+    return bool(get_logging_config(profile_key=profile_key)["log_requests"])
 
 
-def record_activity(level: str, message: str) -> None:
-    """Emit an activity log record respecting log_requests for INFO/DEBUG."""
+def record_activity(level: str, message: str, *, profile_key: str | None = None) -> None:
+    """Emit an activity log record respecting the active profile's log_requests flag."""
     ensure_ring_handler()
+    key = _resolve_key(profile_key)
     upper = level.strip().upper()
     rank = _LEVEL_RANK.get(upper, logging.INFO)
-    if rank < logging.WARNING and not is_request_logging_enabled():
+    if rank < logging.WARNING and not is_request_logging_enabled(profile_key=key):
         return
     activity_logger = logging.getLogger("x_search.activity")
-    activity_logger.log(rank, message)
+    activity_logger.log(rank, message, extra={"_x_search_profile_key": key})
 
 
-def get_log_entries(*, level: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-    """Return captured log entries, optionally filtered by minimum severity."""
+def get_log_entries(
+    *,
+    level: str | None = None,
+    limit: int = 100,
+    profile_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return captured log entries for the active profile, optionally filtered by severity."""
+    key = _resolve_key(profile_key)
     min_rank = _LEVEL_RANK.get((level or "").strip().upper(), 0)
-    bounded = max(1, min(limit, 200))
+    bounded = max(1, min(limit, _MAX_ENTRIES_PER_PROFILE))
     with _state_lock:
-        items = list(_entries)
+        bucket = _entries_by_profile.get(key)
+        items = list(bucket) if bucket is not None else []
     if min_rank:
         items = [e for e in items if _LEVEL_RANK.get(e["level"], 0) >= min_rank]
     return items[-bounded:]
 
 
-def clear_log_entries() -> None:
-    """Clear all buffered log entries."""
+def clear_log_entries(*, profile_key: str | None = None) -> None:
+    """Clear buffered log entries for the active profile only."""
+    key = _resolve_key(profile_key)
     with _state_lock:
-        _entries.clear()
+        bucket = _entries_by_profile.get(key)
+        if bucket is not None:
+            bucket.clear()
+
+
+def reset_all_state() -> None:
+    """Clear all profile-isolated log buffers and configs (intended for tests)."""
+    with _state_lock:
+        _entries_by_profile.clear()
+        _config_by_profile.clear()

@@ -132,10 +132,12 @@ class XClient:
         max_retries: int = 2,
         backoff_base: float = 0.2,
         user_agent: str | None = None,
+        allow_env_fallback: bool = True,
     ) -> None:
-        token = (
-            bearer_token or os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
-        ).strip()
+        raw_token = bearer_token or ""
+        if not raw_token and allow_env_fallback:
+            raw_token = os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
+        token = raw_token.strip()
         if not token:
             raise XCredentialsError(
                 "X_BEARER_TOKEN or TWITTER_BEARER_TOKEN environment variable not set. "

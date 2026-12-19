@@ -200,11 +200,20 @@ def test_concurrent_token_rotation_under_load(monkeypatch: pytest.MonkeyPatch) -
         )
 
     tokens = [f"rot_tok_{i}" for i in range(6)]
+    active_token = {"value": tokens[0]}
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    fake_secret_scope.get_secret = (  # type: ignore[attr-defined]
+        lambda name: active_token["value"] if name == "X_BEARER_TOKEN" else None
+    )
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
     stop_flag = threading.Event()
 
     def _rotator() -> None:
         for tok in tokens:
-            monkeypatch.setenv("X_BEARER_TOKEN", tok)
+            active_token["value"] = tok
             time.sleep(0.005)
         stop_flag.set()
 
@@ -441,11 +450,20 @@ def test_real_internal_client_token_rotation_mid_flight_no_closed_errors(
         return real_async_client(transport=_SlowMockTransport(), **kwargs)
 
     tokens = [f"real_rot_{i}" for i in range(6)]
+    active_token = {"value": tokens[0]}
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    fake_secret_scope.get_secret = (  # type: ignore[attr-defined]
+        lambda name: active_token["value"] if name == "X_BEARER_TOKEN" else None
+    )
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
     stop_flag = threading.Event()
 
     def _rotator() -> None:
         for tok in tokens:
-            monkeypatch.setenv("X_BEARER_TOKEN", tok)
+            active_token["value"] = tok
             time.sleep(0.008)
         stop_flag.set()
 

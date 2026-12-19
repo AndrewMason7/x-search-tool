@@ -219,7 +219,8 @@ def _register_skills(ctx: Any, *, plugin_dir: Path | None) -> None:
 
 def register(ctx: Any, *, plugin_dir: Path | None = None) -> None:
     """Register x-search tools, commands, lifecycle hooks, and bundled skills."""
-    hermes_tools.set_config_getter(getattr(ctx, "get_config", None))
+    profile_key = logging_state.current_profile_key()
+    hermes_tools.set_config_getter(getattr(ctx, "get_config", None), profile_key=profile_key)
 
     default_max = _read_config(ctx, "default_max_results", 10)
     default_sort = _read_config(ctx, "default_sort_order", "recency")
@@ -229,10 +230,12 @@ def register(ctx: Any, *, plugin_dir: Path | None = None) -> None:
     hermes_tools.configure_defaults(
         default_max_results=default_max if isinstance(default_max, int) else None,
         default_sort_order=default_sort if isinstance(default_sort, str) else None,
+        profile_key=profile_key,
     )
     logging_state.apply_logging_config(
         log_level=log_level if isinstance(log_level, str) else None,
         log_requests=log_requests if isinstance(log_requests, bool) else None,
+        profile_key=profile_key,
     )
 
     for schema, handler in _TOOL_REGISTRY:

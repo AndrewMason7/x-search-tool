@@ -75,14 +75,41 @@ class _FakeContext:
 @pytest.fixture(autouse=True)
 def _reset_hermes_runtime(monkeypatch: pytest.MonkeyPatch) -> Any:
     hermes_tools.reset_runtime()
-    logging_state.clear_log_entries()
+    logging_state.reset_all_state()
     logging_state.apply_logging_config(log_level="INFO", log_requests=True)
     monkeypatch.delenv("X_BEARER_TOKEN", raising=False)
     monkeypatch.delenv("TWITTER_BEARER_TOKEN", raising=False)
     yield
     hermes_tools.reset_runtime()
-    logging_state.clear_log_entries()
+    logging_state.reset_all_state()
     logging_state.apply_logging_config(log_level="INFO", log_requests=True)
+
+
+def _install_scoped_secret_env(
+    monkeypatch: pytest.MonkeyPatch,
+    secrets: dict[str, str] | None = None,
+    *,
+    home: str = "/tmp/hermes-plugin-test",
+    read_os_env: bool = False,
+) -> None:
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    backing = secrets if secrets is not None else {}
+
+    def _get_secret(name: str) -> str | None:
+        if name in backing:
+            return backing[name]
+        if read_os_env:
+            import os
+
+            return os.environ.get(name)
+        return None
+
+    fake_secret_scope.get_secret = _get_secret  # type: ignore[attr-defined]
+    fake_secret_scope.current_secret_scope_home = lambda: home  # type: ignore[attr-defined]
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
 
 
 def test_register_registers_declared_tools_and_skill() -> None:
@@ -124,15 +151,29 @@ def test_root_init_registers_plugin() -> None:
     assert [s[0] for s in ctx.skills] == ["x-search"]
 
 
-def test_has_credentials_checks_env_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_has_credentials_uses_only_scoped_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without agent.secret_scope installed, plugin credential resolution fails closed.
+    monkeypatch.setitem(sys.modules, "agent", None)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)
+    monkeypatch.setenv("X_BEARER_TOKEN", "ambient_env_must_not_leak")
+    monkeypatch.setenv("TWITTER_BEARER_TOKEN", "ambient_tw_must_not_leak")
+    assert hermes_tools.resolve_bearer_token() == ""
     assert hermes_tools.has_credentials() is False
 
-    monkeypatch.setenv("TWITTER_BEARER_TOKEN", "tw_tok")
-    assert hermes_tools.has_credentials() is True
+    # XClient with allow_env_fallback=False must also refuse ambient env credentials.
+    with pytest.raises(XCredentialsError):
+        XClient(bearer_token="", allow_env_fallback=False)
 
-    monkeypatch.delenv("TWITTER_BEARER_TOKEN")
-    monkeypatch.setenv("X_BEARER_TOKEN", "x_tok")
+    # With agent.secret_scope installed, scoped secrets resolve properly.
+    scoped: dict[str, str] = {"TWITTER_BEARER_TOKEN": "tw_tok"}
+    _install_scoped_secret_env(monkeypatch, scoped)
     assert hermes_tools.has_credentials() is True
+    assert hermes_tools.resolve_bearer_token() == "tw_tok"
+
+    scoped.clear()
+    scoped["X_BEARER_TOKEN"] = "x_tok"
+    assert hermes_tools.has_credentials() is True
+    assert hermes_tools.resolve_bearer_token() == "x_tok"
 
 
 def test_resolve_bearer_token_prefers_hermes_secret_scope(
@@ -429,7 +470,7 @@ def test_register_passes_requires_env_and_emoji_when_supported() -> None:
 
 
 def test_on_unload_closes_pooled_clients_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("X_BEARER_TOKEN", "unload_test_token_123456")
+    _install_scoped_secret_env(monkeypatch, {"X_BEARER_TOKEN": "unload_test_token_123456"})
     ctx = _RichContext()
     hermes_plugin.register(ctx, plugin_dir=REPO_ROOT)
 
@@ -528,7 +569,7 @@ def test_slash_command_registration_and_dispatch(monkeypatch: pytest.MonkeyPatch
     assert "missing credentials" in status_missing
 
     # Status with credentials
-    monkeypatch.setenv("X_BEARER_TOKEN", "abcd1234567890wxyz")
+    _install_scoped_secret_env(monkeypatch, {"X_BEARER_TOKEN": "abcd1234567890wxyz"})
     status_ready = handler("status")
     assert "ready" in status_ready
     assert "abcd...wxyz" in status_ready
@@ -572,7 +613,7 @@ def test_cli_subcommand_registration_and_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("X_BEARER_TOKEN", "cli_tok_1234567890")
+    _install_scoped_secret_env(monkeypatch, {"X_BEARER_TOKEN": "cli_tok_1234567890"})
     ctx = _RichContext()
     hermes_plugin.register(ctx, plugin_dir=REPO_ROOT)
 
@@ -771,9 +812,36 @@ def test_redact_secrets_survives_unscoped_secret_error(
         "Authorization: Bearer inline_tok_abc token=env_secret_value_9999"
     )
     assert "inline_tok_abc" not in redacted
-    assert "env_secret_value_9999" not in redacted
     assert "Bearer [REDACTED]" in redacted
-    assert "[REDACTED]" in redacted
+    # Must NOT read os.environ when secret_scope raises UnscopedSecretError.
+    assert "env_secret_value_9999" in redacted
+
+
+def test_hermes_tools_config_and_defaults_isolated_by_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_home = {"value": "/tmp/hermes-profile-a"}
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    fake_secret_scope.current_secret_scope_home = lambda: active_home["value"]  # type: ignore[attr-defined]
+    fake_secret_scope.get_secret = lambda _name: None  # type: ignore[attr-defined]
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+
+    ctx_a = _FakeContext({"default_max_results": 50, "default_sort_order": "relevancy"})
+    hermes_plugin.register(ctx_a, plugin_dir=REPO_ROOT)
+
+    active_home["value"] = "/tmp/hermes-profile-b"
+    ctx_b = _FakeContext({"default_max_results": 15, "default_sort_order": "recency"})
+    hermes_plugin.register(ctx_b, plugin_dir=REPO_ROOT)
+
+    assert hermes_tools._get_default_max_results() == 15
+    assert hermes_tools._get_default_sort_order() == "recency"
+
+    active_home["value"] = "/tmp/hermes-profile-a"
+    assert hermes_tools._get_default_max_results() == 50
+    assert hermes_tools._get_default_sort_order() == "relevancy"
 
 
 def test_entry_point_registration_falls_back_to_bundled_skills(

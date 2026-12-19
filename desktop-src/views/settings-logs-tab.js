@@ -139,30 +139,30 @@ export function SettingsAndLogsTab({
 
   const handleUpdateLogging = useCallback(
     async (nextLevel, nextRequests) => {
+      const prevLevel = logLevel
+      const prevRequests = logRequests
       setLogLevel(nextLevel)
       setLogRequests(nextRequests)
       setSavingLogging(true)
       try {
+        await persistPluginSettings({
+          log_level: nextLevel,
+          log_requests: nextRequests,
+        })
         await ctx.rest('/logging', {
           method: 'POST',
           body: { log_level: nextLevel, log_requests: nextRequests },
         })
-        try {
-          await persistPluginSettings({
-            log_level: nextLevel,
-            log_requests: nextRequests,
-          })
-        } catch {
-          // Runtime logging already updated even if config persistence is unavailable.
-        }
         await loadLogs(logFilter)
       } catch (err) {
-        host.notifyError(err, 'Failed to update logging configuration')
+        setLogLevel(prevLevel)
+        setLogRequests(prevRequests)
+        host.notifyError(err, 'Failed to persist logging configuration')
       } finally {
         setSavingLogging(false)
       }
     },
-    [ctx, loadLogs, logFilter, persistPluginSettings],
+    [ctx, loadLogs, logFilter, logLevel, logRequests, persistPluginSettings],
   )
 
   const handleClearLogs = useCallback(async () => {

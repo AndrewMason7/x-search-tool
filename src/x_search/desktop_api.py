@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -40,6 +39,10 @@ logger = logging.getLogger("x_search.desktop_api")
 _ALLOWED_SORT_ORDERS = {"recency", "relevancy"}
 _ALLOWED_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 _ENDPOINTS = ("search", "search_all", "tweets", "counts")
+
+
+class PersistenceUnavailableError(RuntimeError):
+    """Raised when Hermes secure credential persistence is unavailable or fails."""
 
 
 class _AsyncClientLease:
@@ -105,8 +108,9 @@ def _mask_token(token: str) -> str | None:
 
 
 def _read_plugin_settings() -> dict[str, Any]:
-    """Read plugins.entries.x-search.settings via Hermes config helper, with safe defaults."""
-    current_log = logging_state.get_logging_config()
+    """Read plugins.entries.x-search.settings via Hermes config helper, scoped to active profile."""
+    profile_key = logging_state.current_profile_key()
+    current_log = logging_state.get_logging_config(profile_key=profile_key)
     defaults: dict[str, Any] = {
         "default_max_results": 10,
         "default_sort_order": "recency",
@@ -120,7 +124,8 @@ def _read_plugin_settings() -> dict[str, Any]:
     except ImportError:
         logging_state.ensure_ring_handler()
         return defaults
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to read x-search plugin config for profile %s: %s", profile_key, exc)
         logging_state.ensure_ring_handler()
         return defaults
 
@@ -144,6 +149,7 @@ def _read_plugin_settings() -> dict[str, Any]:
     logging_state.apply_logging_config(
         log_level=defaults["log_level"],
         log_requests=defaults["log_requests"],
+        profile_key=profile_key,
     )
     return defaults
 
@@ -161,7 +167,11 @@ async def _get_or_create_async_lease(*, acquire: bool) -> tuple[XClient, _AsyncC
         if lease is not None:
             _async_leases.move_to_end(digest)
         else:
-            client = XClient(bearer_token=token, user_agent=_resolve_user_agent())
+            client = XClient(
+                bearer_token=token,
+                user_agent=_resolve_user_agent(),
+                allow_env_fallback=False,
+            )
             lease = _AsyncClientLease(client)
             _async_leases[digest] = lease
             while len(_async_leases) > _MAX_CACHED_CLIENTS:
@@ -308,7 +318,8 @@ async def get_status() -> dict[str, Any]:
     if configured:
         digest = hermes_tools.token_digest(token)
         shared = hermes_tools.get_shared_rate_limits_map(digest)
-        lease = _async_leases.get(digest)
+        async with _get_lock():
+            lease = _async_leases.get(digest)
         for ep in _ENDPOINTS:
             status = shared.get(ep)
             if (status is None or status.limit is None) and lease is not None:
@@ -365,7 +376,11 @@ async def test_connection(body: dict[str, Any] | None = None) -> dict[str, Any]:
         candidate = _optional_str((body or {}).get("bearer_token"), "bearer_token")
         if candidate is not None and candidate.strip():
             clean_token = candidate.strip()
-            temp_client = XClient(bearer_token=clean_token, user_agent=_resolve_user_agent())
+            temp_client = XClient(
+                bearer_token=clean_token,
+                user_agent=_resolve_user_agent(),
+                allow_env_fallback=False,
+            )
             try:
                 latency_ms, rl = await _probe_client(temp_client)
             finally:
@@ -391,13 +406,18 @@ async def test_connection(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _persist_bearer_token(token: str) -> None:
-    """Persist X_BEARER_TOKEN via Hermes secure credential helper."""
+    """Persist X_BEARER_TOKEN via Hermes secure credential helper; fail closed if unavailable."""
     try:
         from hermes_cli.config import save_env_value_secure
+    except ImportError as exc:
+        raise PersistenceUnavailableError(
+            "Secure credential persistence (hermes_cli.config.save_env_value_secure) is unavailable."
+        ) from exc
 
-        save_env_value_secure("X_BEARER_TOKEN", token)
-    except ImportError:
-        os.environ["X_BEARER_TOKEN"] = token
+    result = save_env_value_secure("X_BEARER_TOKEN", token)
+    if isinstance(result, dict) and result.get("success") is False:
+        reason = result.get("error") or "credential store rejected write"
+        raise PersistenceUnavailableError(f"Failed to persist X_BEARER_TOKEN: {reason}")
 
 
 def _broadcast_settings_changed() -> None:
@@ -442,6 +462,9 @@ async def save_credentials(body: dict[str, Any]) -> dict[str, Any]:
         await reset_desktop_client()
         hermes_tools.reset_clients()
         _broadcast_settings_changed()
+    except PersistenceUnavailableError as exc:
+        logger.warning("Credential persistence unavailable for X_BEARER_TOKEN: %s", exc)
+        return _error_payload("persistence_unavailable", str(exc))
     except Exception as exc:
         logger.exception("Failed to persist X_BEARER_TOKEN")
         return _error_payload("unexpected_error", f"Failed to save token: {exc}")
