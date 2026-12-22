@@ -8,7 +8,7 @@ metadata:
   hermes:
     tags: [x, twitter, search, social, research]
     related_skills: []
-    requires_toolsets: [x_search]
+    requires_toolsets: [x_api_search]
 required_environment_variables:
   - name: X_BEARER_TOKEN
     prompt: "X (Twitter) API v2 App-Only Bearer Token"
@@ -33,7 +33,7 @@ Use this skill when the user wants to:
 
 ## Quick Reference
 
-The `x_search` toolset (available as native Hermes plugin tools and via the `x-search` MCP server) provides five read-only tools, plus the `/x-search` slash command in Hermes chat:
+The `x_api_search` toolset (available as native Hermes plugin tools and via the `x-search` MCP server) provides five read-only tools, plus the `/x-search` slash command in Hermes chat:
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |

@@ -177,7 +177,7 @@ def _register_tool_with_metadata(
 ) -> None:
     reg_kwargs: dict[str, Any] = {
         "name": schema["name"],
-        "toolset": "x_search",
+        "toolset": "x_api_search",
         "schema": schema,
         "handler": handler,
         "check_fn": hermes_tools.has_credentials,

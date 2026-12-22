@@ -125,7 +125,7 @@ def test_register_registers_declared_tools_and_skill() -> None:
         "check_rate_limits",
     ]
     for entry in ctx.tools:
-        assert entry["toolset"] == "x_search"
+        assert entry["toolset"] == "x_api_search"
         assert entry["schema"]["name"] == entry["name"]
         assert "parameters" in entry["schema"]
         assert callable(entry["handler"])
