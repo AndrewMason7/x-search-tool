@@ -19,6 +19,8 @@ from x_search.client import (
     XCredentialsError,
     XRateLimitError,
     XValidationError,
+    is_valid_bearer_token,
+    validate_bearer_token,
 )
 from x_search.hermes_tools import (
     _ARCHIVE_AUTH_HINT,
@@ -99,9 +101,11 @@ def _dig_dict(mapping: Any, *keys: str) -> dict[str, Any]:
 
 
 def _mask_token(token: str) -> str | None:
-    cleaned = token.strip()
+    cleaned = token.strip(" ")
     if not cleaned:
         return None
+    if not is_valid_bearer_token(cleaned):
+        return "••••••••"
     if len(cleaned) > 8:
         return f"{cleaned[:4]}••••{cleaned[-4:]}"
     return "••••••••"
@@ -125,7 +129,11 @@ def _read_plugin_settings() -> dict[str, Any]:
         logging_state.ensure_ring_handler()
         return defaults
     except Exception as exc:
-        logger.warning("Failed to read x-search plugin config for profile %s: %s", profile_key, exc)
+        logger.warning(
+            "Failed to read x-search plugin config for profile %s (%s)",
+            profile_key,
+            type(exc).__name__,
+        )
         logging_state.ensure_ring_handler()
         return defaults
 
@@ -159,6 +167,7 @@ async def _get_or_create_async_lease(*, acquire: bool) -> tuple[XClient, _AsyncC
     token = resolve_bearer_token()
     if not token:
         raise XCredentialsError(_CREDENTIALS_HELP)
+    token = validate_bearer_token(token)
 
     digest = hermes_tools.token_digest(token)
     evicted_to_close: list[XClient] = []
@@ -277,7 +286,10 @@ async def _run_endpoint(
     try:
         result = await fn()
         return {"ok": True, **result}
-    except XCredentialsError:
+    except XCredentialsError as exc:
+        if getattr(exc, "code", "missing_credentials") == "invalid_credentials":
+            logging_state.record_activity("WARNING", f"Invalid X API credentials: {exc}")
+            return _error_payload("invalid_credentials", str(exc))
         logging_state.record_activity("WARNING", "X API credentials missing.")
         return _error_payload("missing_credentials", _CREDENTIALS_HELP)
     except XValidationError as exc:
@@ -305,8 +317,11 @@ async def _run_endpoint(
         logging_state.record_activity("WARNING", f"Invalid request arguments: {exc}")
         return _error_payload("invalid_arguments", str(exc))
     except Exception as exc:
-        logger.exception("Unexpected error in desktop_api handler")
-        return _error_payload("unexpected_error", str(exc))
+        safe_msg = logging_state._redact_secrets(str(exc))
+        logger.error(
+            "Unexpected error in desktop_api handler (%s): %s", type(exc).__name__, safe_msg
+        )
+        return _error_payload("unexpected_error", safe_msg)
 
 
 async def get_status() -> dict[str, Any]:
@@ -374,8 +389,13 @@ async def test_connection(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
     async def _exec() -> dict[str, Any]:
         candidate = _optional_str((body or {}).get("bearer_token"), "bearer_token")
-        if candidate is not None and candidate.strip():
-            clean_token = candidate.strip()
+        if candidate is not None and candidate != "":
+            if not candidate.strip(" "):
+                raise XValidationError("Bearer token cannot be empty.")
+            try:
+                clean_token = validate_bearer_token(candidate)
+            except XCredentialsError as exc:
+                raise XValidationError(str(exc)) from None
             temp_client = XClient(
                 bearer_token=clean_token,
                 user_agent=_resolve_user_agent(),
@@ -389,7 +409,12 @@ async def test_connection(body: dict[str, Any] | None = None) -> dict[str, Any]:
         else:
             async with _leased_async_client() as client:
                 latency_ms, rl = await _probe_client(client)
-            masked = _mask_token(resolve_bearer_token())
+                token_for_mask = (
+                    client.bearer_token
+                    if isinstance(getattr(client, "bearer_token", None), str)
+                    else resolve_bearer_token()
+                )
+            masked = _mask_token(token_for_mask)
 
         logging_state.record_activity(
             "INFO",
@@ -438,15 +463,20 @@ async def save_credentials(body: dict[str, Any]) -> dict[str, Any]:
         return _error_payload("invalid_arguments", "Request body must be a JSON object.")
 
     raw_token = body.get("bearer_token")
-    if not isinstance(raw_token, str) or not raw_token.strip():
+    if not isinstance(raw_token, str) or not raw_token.strip(" "):
         return _error_payload("validation_error", "Bearer token cannot be empty.")
+
+    try:
+        clean_token = validate_bearer_token(raw_token)
+    except XCredentialsError as exc:
+        logging_state.record_activity("WARNING", f"Validation error: {exc}")
+        return _error_payload("validation_error", str(exc))
 
     try:
         verify = _coerce_bool(body.get("verify"), True, "verify")
     except ValueError as exc:
         return _error_payload("invalid_arguments", str(exc))
 
-    clean_token = raw_token.strip()
     latency_ms: int | None = None
     rate_limit: dict[str, Any] | None = None
 
@@ -463,11 +493,14 @@ async def save_credentials(body: dict[str, Any]) -> dict[str, Any]:
         hermes_tools.reset_clients()
         _broadcast_settings_changed()
     except PersistenceUnavailableError as exc:
-        logger.warning("Credential persistence unavailable for X_BEARER_TOKEN: %s", exc)
-        return _error_payload("persistence_unavailable", str(exc))
+        safe_msg = logging_state._redact_secrets(str(exc))
+        if len(clean_token) >= 6 and clean_token in safe_msg:
+            safe_msg = safe_msg.replace(clean_token, "[REDACTED]")
+        logger.warning("Credential persistence unavailable for X_BEARER_TOKEN: %s", safe_msg)
+        return _error_payload("persistence_unavailable", safe_msg)
     except Exception as exc:
-        logger.exception("Failed to persist X_BEARER_TOKEN")
-        return _error_payload("unexpected_error", f"Failed to save token: {exc}")
+        logger.error("Failed to persist X_BEARER_TOKEN (%s)", type(exc).__name__)
+        return _error_payload("unexpected_error", f"Failed to save token ({type(exc).__name__}).")
 
     masked = _mask_token(clean_token)
     logging_state.record_activity(

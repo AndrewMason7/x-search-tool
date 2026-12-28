@@ -24,7 +24,11 @@ _DEFAULT_PROFILE_KEY = "default"
 _DEFAULT_LOG_LEVEL = "INFO"
 _DEFAULT_LOG_REQUESTS = True
 
+_QUOTED_BEARER_PATTERN = re.compile(
+    r"(['\"])(Bearer\s+)(?:(?!\1).)+(\1)", re.IGNORECASE | re.DOTALL
+)
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)([^\s\"']+)", re.IGNORECASE)
+_SECRET_SPLIT_PATTERN = re.compile(r"[\r\n\t\x00]+")
 
 _state_lock = threading.Lock()
 _entries_by_profile: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
@@ -103,14 +107,23 @@ def _get_or_create_entries_unlocked(key: str) -> deque[dict[str, Any]]:
 
 def _redact_secrets(text: str) -> str:
     """Mask Authorization Bearer strings and scoped X bearer tokens (never reads os.environ)."""
-    cleaned = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
+    cleaned = _QUOTED_BEARER_PATTERN.sub(r"\1\2[REDACTED]\3", text)
+    cleaned = _BEARER_PATTERN.sub(r"\1[REDACTED]", cleaned)
     try:
         from agent.secret_scope import get_secret
 
         for env_name in ("X_BEARER_TOKEN", "TWITTER_BEARER_TOKEN"):
-            val = (get_secret(env_name) or "").strip()
-            if val and len(val) >= 6 and val in cleaned:
-                cleaned = cleaned.replace(val, "[REDACTED]")
+            raw_val = get_secret(env_name)
+            if not isinstance(raw_val, str) or not raw_val:
+                continue
+            candidates = {raw_val, raw_val.strip(), repr(raw_val)[1:-1]}
+            for part in _SECRET_SPLIT_PATTERN.split(raw_val):
+                stripped_part = part.strip()
+                if stripped_part:
+                    candidates.add(stripped_part)
+            for val in sorted(candidates, key=len, reverse=True):
+                if val and len(val) >= 6 and val in cleaned:
+                    cleaned = cleaned.replace(val, "[REDACTED]")
     except Exception:
         # Never fall back to os.environ and never break log emission when no scope is bound.
         pass

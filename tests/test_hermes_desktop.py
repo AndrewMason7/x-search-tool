@@ -1516,3 +1516,209 @@ console.log('A_B_A_DESKTOP_ISOLATION_OK')
         f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     assert "A_B_A_DESKTOP_ISOLATION_OK" in proc.stdout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "cand_secret_999\rX-Evil: 1",
+        "cand_secret_999\nX-Evil: 1",
+        "cand_secret_999\r\n",
+        "cand_secret_999\x00tail",
+        "cand_secret_999\x7ftail",
+        "cand_secret_999\ttail",
+        "cand_secret_999 tail",
+        "cand_secret_999é",
+        "\r\n",
+        "\t",
+        "   ",
+    ],
+)
+async def test_candidate_token_calls_reject_malformed_tokens_without_saving_or_http(
+    bad_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    saved_calls: list[tuple[str, str]] = []
+    fake_cli = types.ModuleType("hermes_cli")
+    fake_cfg = types.ModuleType("hermes_cli.config")
+    fake_cfg.save_env_value_secure = lambda k, v: saved_calls.append((k, v))  # type: ignore[attr-defined]
+    fake_cli.config = fake_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake_cfg)
+
+    caplog.set_level(logging.DEBUG, logger="x_search")
+    logging_state.clear_log_entries()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+
+    with patch("x_search.client.httpx.AsyncClient") as mock_http:
+        save_verified = await desktop_api.save_credentials(
+            {"bearer_token": bad_token, "verify": True}
+        )
+        save_unverified = await desktop_api.save_credentials(
+            {"bearer_token": bad_token, "verify": False}
+        )
+        test_res = await desktop_api.test_connection({"bearer_token": bad_token})
+
+    mock_http.assert_not_called()
+    assert saved_calls == []
+
+    for res in (save_verified, save_unverified, test_res):
+        assert res["ok"] is False
+        assert res["code"] == "validation_error"
+        serialized = json.dumps(res)
+        assert "cand_secret_999" not in serialized
+        assert "X-Evil" not in serialized
+
+    ring_text = "\n".join(e["message"] for e in logging_state.get_log_entries())
+    assert "cand_secret_999" not in caplog.text
+    assert "X-Evil" not in caplog.text
+    assert "cand_secret_999" not in ring_text
+    assert "X-Evil" not in ring_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_scoped_token",
+    [
+        "scoped_secret_777\r\nX-Evil: 1",
+        "scoped_secret_777\r\n",
+        "scoped_secret_777\x00tail",
+        "scoped_secret_777\ttail",
+        "scoped_secret_777 tail",
+        "scoped_secret_777é",
+    ],
+)
+async def test_scoped_calls_reject_malformed_stored_secret_without_http_or_leak(
+    bad_scoped_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    store = _install_secret_scope(monkeypatch, env_backed=False)
+    store["X_BEARER_TOKEN"] = bad_scoped_token
+
+    caplog.set_level(logging.DEBUG, logger="x_search")
+    logging_state.clear_log_entries()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+
+    with patch("x_search.client.httpx.AsyncClient") as mock_http:
+        search_res = await desktop_api.run_search({"mode": "recent", "query": "hermes"})
+        counts_res = await desktop_api.run_counts({"query": "hermes"})
+        post_res = await desktop_api.run_get_post({"post_id_or_url": "1840000000000000001"})
+        conn_none = await desktop_api.test_connection(None)
+        conn_empty = await desktop_api.test_connection({})
+        rl_res = await desktop_api.get_rate_limits("search")
+        status_res = await desktop_api.get_status()
+
+    mock_http.assert_not_called()
+
+    for res in (search_res, counts_res, post_res, conn_none, conn_empty, rl_res):
+        assert res["ok"] is False
+        assert res["code"] == "invalid_credentials"
+        serialized = json.dumps(res)
+        assert "scoped_secret_777" not in serialized
+        assert "X-Evil" not in serialized
+
+    assert status_res["ok"] is True
+    assert status_res["masked_token"] == "••••••••"
+    assert "scoped_secret_777" not in json.dumps(status_res)
+
+    ring_text = "\n".join(e["message"] for e in logging_state.get_log_entries())
+    assert "scoped_secret_777" not in caplog.text
+    assert "X-Evil" not in caplog.text
+    assert "scoped_secret_777" not in ring_text
+    assert "X-Evil" not in ring_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        "LocalProtocolError",
+        "ProtocolError",
+        "RequestError",
+    ],
+)
+async def test_desktop_api_transport_error_never_leaks_header_or_token(
+    exc_cls: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    import httpx
+
+    raw_leaking_msg = "Illegal header value b'Bearer secret_tok_123\\r\\n'"
+    error_type = getattr(httpx, exc_cls)
+
+    def _boom_handler(request: httpx.Request) -> httpx.Response:
+        raise error_type(raw_leaking_msg, request=request)
+
+    caplog.set_level(logging.DEBUG, logger="x_search")
+    logging_state.clear_log_entries()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+
+    real_async_client = httpx.AsyncClient
+    with (
+        patch.object(XClient, "_calculate_backoff", return_value=0.0),
+        patch(
+            "x_search.client.httpx.AsyncClient",
+            side_effect=lambda **kw: real_async_client(
+                transport=httpx.MockTransport(_boom_handler), **kw
+            ),
+        ),
+    ):
+        cand_res = await desktop_api.test_connection({"bearer_token": "valid_cand_tok_123"})
+        scoped_res = await desktop_api.run_search({"mode": "recent", "query": "hermes"})
+
+    for res in (cand_res, scoped_res):
+        assert res["ok"] is False
+        assert res["code"] == "api_error"
+        assert exc_cls in res["error"]
+        serialized = json.dumps(res)
+        assert "secret_tok_123" not in serialized
+        assert "Illegal header value" not in serialized
+        assert "Bearer secret" not in serialized
+
+    ring_text = "\n".join(e["message"] for e in logging_state.get_log_entries())
+    assert "secret_tok_123" not in caplog.text
+    assert "Illegal header value" not in caplog.text
+    assert "secret_tok_123" not in ring_text
+    assert "Illegal header value" not in ring_text
+
+
+@pytest.mark.asyncio
+async def test_save_credentials_unexpected_persistence_error_never_leaks_candidate_token(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    fake_cli = types.ModuleType("hermes_cli")
+    fake_cfg = types.ModuleType("hermes_cli.config")
+
+    def _boom_save(_k: str, v: str) -> None:
+        raise RuntimeError(f"write failed for value={v}")
+
+    fake_cfg.save_env_value_secure = _boom_save  # type: ignore[attr-defined]
+    fake_cli.config = fake_cfg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_cli", fake_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", fake_cfg)
+
+    caplog.set_level(logging.DEBUG, logger="x_search")
+    logging_state.clear_log_entries()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+
+    res = await desktop_api.save_credentials(
+        {"bearer_token": "brand_new_candidate_secret_999", "verify": False}
+    )
+    assert res["ok"] is False
+    assert res["code"] == "unexpected_error"
+    assert "brand_new_candidate_secret_999" not in json.dumps(res)
+    assert "brand_new_candidate_secret_999" not in caplog.text
+    ring_text = "\n".join(e["message"] for e in logging_state.get_log_entries())
+    assert "brand_new_candidate_secret_999" not in ring_text

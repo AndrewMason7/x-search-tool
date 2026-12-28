@@ -33,6 +33,10 @@ class XSearchError(Exception):
 class XCredentialsError(XSearchError):
     """Authentication credentials missing or invalid in configuration."""
 
+    def __init__(self, message: str, *, code: str = "missing_credentials") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class XValidationError(XSearchError):
     """Input query or argument validation failed."""
@@ -59,8 +63,68 @@ _NUMERIC_ID_PATTERN = re.compile(r"^\d{1,30}$")
 _MAX_POST_INPUT_LEN = 512
 _ALLOWED_DOMAINS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
 _ALLOWED_SORT_ORDERS = {"recency", "relevancy"}
+_VALID_BEARER_TOKEN_PATTERN = re.compile(r"^[\x21-\x7e]+$")
+_HEADER_CONTROL_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+_QUOTED_BEARER_REDACT_PATTERN = re.compile(
+    r"(['\"])(Bearer\s+)(?:(?!\1).)+(\1)", re.IGNORECASE | re.DOTALL
+)
+_BEARER_REDACT_PATTERN = re.compile(r"(Bearer\s+)([^\s\"']+)", re.IGNORECASE)
+_MAX_ERROR_RESPONSE_LEN = 500
+_INVALID_BEARER_TOKEN_MESSAGE = (
+    "Invalid X API Bearer Token: must contain only printable ASCII characters "
+    "with no whitespace or control characters."
+)
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0)
+
+
+def is_valid_bearer_token(token: str) -> bool:
+    """Return True if token (ignoring outer ASCII spaces) is a valid HTTP Bearer token value."""
+    if not isinstance(token, str):
+        return False
+    cleaned = token.strip(" ")
+    return bool(cleaned) and _VALID_BEARER_TOKEN_PATTERN.fullmatch(cleaned) is not None
+
+
+def validate_bearer_token(token: str) -> str:
+    """Validate and normalize an X API Bearer Token before storage or header construction.
+
+    Rejects empty values, embedded control characters (\\x00-\\x1f, \\x7f, including \\r, \\n, \\t),
+    internal whitespace, and non-ASCII characters without ever echoing the raw token value.
+    """
+    if not isinstance(token, str):
+        raise XCredentialsError(_INVALID_BEARER_TOKEN_MESSAGE, code="invalid_credentials")
+    cleaned = token.strip(" ")
+    if not cleaned:
+        raise XCredentialsError(
+            "X_BEARER_TOKEN or TWITTER_BEARER_TOKEN environment variable not set. "
+            "Please configure your X Bearer Token.",
+            code="missing_credentials",
+        )
+    if _VALID_BEARER_TOKEN_PATTERN.fullmatch(cleaned) is None:
+        raise XCredentialsError(_INVALID_BEARER_TOKEN_MESSAGE, code="invalid_credentials")
+    return cleaned
+
+
+def _resolve_env_bearer_token() -> str:
+    """Read ambient X Bearer Token from process environment (standalone CLI/MCP fallback only)."""
+    return os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
+
+
+def _summarize_transport_error(exc: BaseException) -> str:
+    """Return a safe, categorized summary for an httpx transport/request exception."""
+    exc_name = type(exc).__name__
+    if isinstance(exc, httpx.TimeoutException):
+        category = "timeout"
+    elif isinstance(exc, httpx.ConnectError):
+        category = "connection error"
+    elif isinstance(exc, httpx.ProtocolError):
+        category = "protocol error"
+    elif isinstance(exc, httpx.TransportError):
+        category = "transport error"
+    else:
+        category = "request error"
+    return f"{category} ({exc_name})"
 
 
 def extract_post_id(post_id_or_url: str) -> str:
@@ -134,14 +198,20 @@ class XClient:
         user_agent: str | None = None,
         allow_env_fallback: bool = True,
     ) -> None:
-        raw_token = bearer_token or ""
-        if not raw_token and allow_env_fallback:
-            raw_token = os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
-        token = raw_token.strip()
-        if not token:
-            raise XCredentialsError(
-                "X_BEARER_TOKEN or TWITTER_BEARER_TOKEN environment variable not set. "
-                "Please configure your X Bearer Token."
+        raw_token = "" if bearer_token is None else bearer_token
+        if not isinstance(raw_token, str):
+            raise XCredentialsError(_INVALID_BEARER_TOKEN_MESSAGE, code="invalid_credentials")
+        if not raw_token.strip(" ") and allow_env_fallback:
+            raw_token = _resolve_env_bearer_token()
+        token = validate_bearer_token(raw_token)
+        resolved_ua = (user_agent or "x-search-tool/0.2.0").strip(" ")
+        if (
+            not resolved_ua
+            or not resolved_ua.isascii()
+            or _HEADER_CONTROL_PATTERN.search(resolved_ua)
+        ):
+            raise XValidationError(
+                "Invalid User-Agent header value: must contain only printable ASCII characters."
             )
         self._bearer_token = token
         self._timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
@@ -152,7 +222,7 @@ class XClient:
 
         self._headers = {
             "Authorization": f"Bearer {self._bearer_token}",
-            "User-Agent": user_agent or "x-search-tool/0.2.0",
+            "User-Agent": resolved_ua,
             "Accept": "application/json",
         }
 
@@ -222,6 +292,7 @@ class XClient:
                 self._internal_client = httpx.AsyncClient(
                     timeout=self._timeout,
                     verify=verify,
+                    follow_redirects=False,
                     limits=httpx.Limits(
                         max_keepalive_connections=10,
                         max_connections=20,
@@ -279,21 +350,35 @@ class XClient:
                 return self._rate_limits.get("_last") or RateLimitStatus()
             return RateLimitStatus()
 
+    def _sanitize_error_text(self, raw: str, fallback: str) -> str:
+        cleaned = _QUOTED_BEARER_REDACT_PATTERN.sub(r"\1\2[REDACTED]\3", raw)
+        cleaned = _BEARER_REDACT_PATTERN.sub(r"\1[REDACTED]", cleaned)
+        if len(self._bearer_token) >= 6 and self._bearer_token in cleaned:
+            cleaned = cleaned.replace(self._bearer_token, "[REDACTED]")
+        cleaned = _HEADER_CONTROL_PATTERN.sub(" ", cleaned)
+        cleaned = " ".join(cleaned.split())
+        if not cleaned:
+            return fallback
+        if len(cleaned) > _MAX_ERROR_RESPONSE_LEN:
+            return f"{cleaned[: _MAX_ERROR_RESPONSE_LEN - 3]}..."
+        return cleaned
+
     def _parse_error_response(self, response: httpx.Response) -> str:
+        fallback = f"HTTP {response.status_code}"
         try:
             data = response.json()
             if isinstance(data, dict):
                 if "errors" in data and isinstance(data["errors"], list) and data["errors"]:
                     err = data["errors"][0]
                     if isinstance(err, dict) and "message" in err:
-                        return str(err["message"])
+                        return self._sanitize_error_text(str(err["message"]), fallback)
                 if "detail" in data:
-                    return str(data["detail"])
+                    return self._sanitize_error_text(str(data["detail"]), fallback)
                 if "title" in data:
-                    return str(data["title"])
-            return response.text
+                    return self._sanitize_error_text(str(data["title"]), fallback)
+            return self._sanitize_error_text(response.text, fallback)
         except (ValueError, KeyError):
-            return response.text or f"HTTP {response.status_code}"
+            return self._sanitize_error_text(response.text, fallback)
 
     def _extract_retry_after(self, headers: httpx.Headers) -> float | None:
         try:
@@ -358,6 +443,10 @@ class XClient:
 
                 return self._handle_response(res, endpoint_key=endpoint_key)
 
+            except httpx.LocalProtocolError as e:
+                summary = _summarize_transport_error(e)
+                logger.error("HTTP protocol error communicating with X API: %s", summary)
+                raise XAPIError(f"Network error communicating with X API: {summary}") from None
             except (
                 httpx.ConnectError,
                 httpx.TimeoutException,
@@ -376,11 +465,13 @@ class XClient:
                     )
                     await asyncio.sleep(sleep_time)
                     continue
-                logger.error("Network failure communicating with X API: %s", e)
-                raise XAPIError(f"Network error communicating with X API: {e}") from e
+                summary = _summarize_transport_error(e)
+                logger.error("Network failure communicating with X API: %s", summary)
+                raise XAPIError(f"Network error communicating with X API: {summary}") from None
             except httpx.RequestError as e:
-                logger.error("HTTP request error communicating with X API: %s", e)
-                raise XAPIError(f"Network error communicating with X API: {e}") from e
+                summary = _summarize_transport_error(e)
+                logger.error("HTTP request error communicating with X API: %s", summary)
+                raise XAPIError(f"Network error communicating with X API: {summary}") from None
 
     def _handle_response(self, res: httpx.Response, endpoint_key: str = "search") -> dict[str, Any]:
         if res.status_code == 200:

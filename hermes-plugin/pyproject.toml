@@ -1,0 +1,11 @@
+[project]
+name = "x-search-hermes-plugin"
+version = "0.2.0"
+description = "Native Hermes Agent plugin for X (Twitter) API v2 search, volume trends, post lookup, and Desktop UI"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0,<1.0.0",
+    "pydantic>=2.0.0,<3.0.0",
+]

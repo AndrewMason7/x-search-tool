@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ from x_search.client import (
     XCredentialsError,
     XRateLimitError,
     XValidationError,
+    validate_bearer_token,
 )
 from x_search.models import Post, PostCountsResponse, RateLimitStatus, SearchResponse
 
@@ -87,11 +89,49 @@ class _AsyncRunner:
         self._loop.run_forever()
 
     def run(self, coro: Coroutine[Any, Any, T], timeout: float = 45.0) -> T:
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        ctx = contextvars.copy_context()
+        result_future: concurrent.futures.Future[T] = concurrent.futures.Future()
+        task_holder: list[asyncio.Task[T]] = []
+
+        def _schedule() -> None:
+            if result_future.cancelled():
+                coro.close()
+                return
+            try:
+                task = self._loop.create_task(coro, context=ctx)
+            except TypeError:  # pragma: no cover - Python <3.11 fallback
+                task = ctx.run(self._loop.create_task, coro)
+            task_holder.append(task)
+
+            def _on_done(done_task: asyncio.Task[T]) -> None:
+                if result_future.done():
+                    return
+                if done_task.cancelled():
+                    result_future.cancel()
+                else:
+                    exc = done_task.exception()
+                    if exc is not None:
+                        result_future.set_exception(exc)
+                    else:
+                        result_future.set_result(done_task.result())
+
+            task.add_done_callback(_on_done)
+
         try:
-            return future.result(timeout=timeout)
+            self._loop.call_soon_threadsafe(_schedule)
+        except RuntimeError:
+            coro.close()
+            raise
+
+        try:
+            return result_future.result(timeout=timeout)
         except (TimeoutError, concurrent.futures.TimeoutError) as exc:
-            future.cancel()
+            result_future.cancel()
+            if task_holder:
+                try:
+                    self._loop.call_soon_threadsafe(task_holder[0].cancel)
+                except RuntimeError:
+                    pass
             raise XAPIError("X API request timed out.") from exc
 
     def close(self) -> None:
@@ -288,7 +328,10 @@ def _resolve_secret(name: str) -> str:
         from agent.secret_scope import get_secret
     except ImportError:
         return ""
-    return (get_secret(name) or "").strip()
+    raw = get_secret(name)
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip(" ")
 
 
 def resolve_bearer_token() -> str:
@@ -384,6 +427,7 @@ def _get_or_create_client_lease(*, acquire: bool) -> tuple[XClient, _ClientLease
     token = resolve_bearer_token()
     if not token:
         raise XCredentialsError(_CREDENTIALS_HELP)
+    token = validate_bearer_token(token)
 
     digest = token_digest(token)
     evicted_to_close: list[XClient] = []
@@ -569,7 +613,10 @@ def _run_tool(
     """Execute a synchronous tool body and guarantee a JSON string return value."""
     try:
         return json.dumps(fn(), ensure_ascii=False)
-    except XCredentialsError:
+    except XCredentialsError as exc:
+        if getattr(exc, "code", "missing_credentials") == "invalid_credentials":
+            logger.warning("Invalid X credentials during Hermes tool call: %s", exc)
+            return _error_json("invalid_credentials", str(exc))
         logger.warning("X credentials missing during Hermes tool call.")
         return _error_json("missing_credentials", _CREDENTIALS_HELP)
     except XValidationError as exc:
@@ -597,8 +644,13 @@ def _run_tool(
         logger.warning("Invalid argument type/value in Hermes tool call: %s", exc)
         return _error_json("invalid_arguments", str(exc))
     except Exception as exc:
-        logger.exception("Unexpected error in Hermes x-search tool")
-        return _error_json("unexpected_error", str(exc))
+        safe_msg = logging_state._redact_secrets(str(exc))
+        logger.error(
+            "Unexpected error in Hermes x-search tool (%s): %s",
+            type(exc).__name__,
+            safe_msg,
+        )
+        return _error_json("unexpected_error", safe_msg)
 
 
 def _require_args_dict(args: Any) -> dict[str, Any]:

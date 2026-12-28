@@ -916,3 +916,117 @@ def test_hermes_real_path_plugin_and_skill_validation(
     if callable(lint_skill):
         skill_res = lint_skill(REPO_ROOT / "skills" / "x-search" / "SKILL.md")
         assert getattr(skill_res, "ok", True) is True
+
+
+def test_hermes_tools_and_slash_status_reject_malformed_scoped_secret(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    bad_secret = "hermes_scoped_secret_888\r\nX-Injected: 1"
+    _install_scoped_secret_env(monkeypatch, {"X_BEARER_TOKEN": bad_secret})
+
+    caplog.set_level(logging.DEBUG, logger="x_search")
+    logging_state.clear_log_entries()
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True)
+
+    with patch("x_search.client.httpx.AsyncClient") as mock_http:
+        tool_outputs = [
+            json.loads(hermes_tools.search_recent_posts({"query": "hermes"})),
+            json.loads(hermes_tools.search_full_archive_posts({"query": "hermes"})),
+            json.loads(hermes_tools.get_post_counts({"query": "hermes"})),
+            json.loads(hermes_tools.get_post({"post_id_or_url": "1840000000000000001"})),
+            json.loads(hermes_tools.check_rate_limits({"endpoint": "search"})),
+        ]
+        slash_status = hermes_plugin._format_slash_status()
+
+    mock_http.assert_not_called()
+
+    for data in tool_outputs:
+        assert data["code"] == "invalid_credentials"
+        serialized = json.dumps(data)
+        assert "hermes_scoped_secret_888" not in serialized
+        assert "X-Injected" not in serialized
+
+    assert "invalid credentials" in slash_status
+    assert "hermes_scoped_secret_888" not in slash_status
+    assert "X-Injected" not in slash_status
+
+    ring_text = "\n".join(e["message"] for e in logging_state.get_log_entries())
+    assert "hermes_scoped_secret_888" not in caplog.text
+    assert "X-Injected" not in caplog.text
+    assert "hermes_scoped_secret_888" not in ring_text
+    assert "X-Injected" not in ring_text
+
+
+def test_async_runner_propagates_contextvars_for_profile_log_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextvars
+
+    default_home = str((tmp_path / "profile-default").resolve())
+    beta_home = str((tmp_path / "profile-beta").resolve())
+
+    scope_home_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_scope_home", default=default_home
+    )
+    secrets_by_home = {
+        default_home: "default_tok_123456",
+        beta_home: "beta_tok_654321",
+    }
+
+    fake_agent = types.ModuleType("agent")
+    fake_secret_scope = types.ModuleType("agent.secret_scope")
+    fake_secret_scope.current_secret_scope_home = lambda: scope_home_var.get()  # type: ignore[attr-defined]
+    fake_secret_scope.get_secret = (  # type: ignore[attr-defined]
+        lambda name: secrets_by_home.get(scope_home_var.get()) if name == "X_BEARER_TOKEN" else None
+    )
+    fake_agent.secret_scope = fake_secret_scope  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake_secret_scope)
+
+    logging_state.reset_all_state()
+    logging_state.apply_logging_config(
+        log_level="DEBUG", log_requests=True, profile_key=default_home
+    )
+    logging_state.apply_logging_config(log_level="DEBUG", log_requests=True, profile_key=beta_home)
+
+    real_async_client = httpx.AsyncClient
+    with patch(
+        "x_search.client.httpx.AsyncClient",
+        side_effect=lambda **kw: real_async_client(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(200, json={"data": [], "meta": {"result_count": 0}})
+            ),
+            **kw,
+        ),
+    ):
+        ctx_token = scope_home_var.set(beta_home)
+        try:
+            raw = hermes_tools.search_recent_posts({"query": "ctxvar_isolation"})
+        finally:
+            scope_home_var.reset(ctx_token)
+
+    assert json.loads(raw)["result_count"] == 0
+
+    default_entries = logging_state.get_log_entries(profile_key=default_home)
+    beta_entries = logging_state.get_log_entries(profile_key=beta_home)
+    assert default_entries == []
+    assert any(e["logger"] == "x_search.client" for e in beta_entries)
+
+
+def test_redact_secrets_handles_quoted_multiline_and_escaped_bearer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_scoped_secret_env(monkeypatch, {"X_BEARER_TOKEN": "part1_secret\r\npart2_secret"})
+    quoted = "Illegal header value b'Bearer part1_secret\r\npart2_secret'"
+    redacted_quoted = logging_state._redact_secrets(quoted)
+    assert "part1_secret" not in redacted_quoted
+    assert "part2_secret" not in redacted_quoted
+
+    escaped = "Illegal header value b'Bearer part1_secret\\r\\npart2_secret'"
+    redacted_escaped = logging_state._redact_secrets(escaped)
+    assert "part1_secret" not in redacted_escaped
+    assert "part2_secret" not in redacted_escaped

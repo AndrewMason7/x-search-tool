@@ -1,5 +1,6 @@
 """Unit tests for X API v2 client."""
 
+import logging
 import sys
 import types
 from email.utils import parsedate_to_datetime
@@ -16,6 +17,8 @@ from x_search.client import (
     XRateLimitError,
     XValidationError,
     extract_post_id,
+    is_valid_bearer_token,
+    validate_bearer_token,
     validate_iso_timestamp,
     validate_time_range,
 )
@@ -728,3 +731,173 @@ def test_extract_retry_after_integer_and_http_date(monkeypatch: pytest.MonkeyPat
     http_date = "Wed, 21 Oct 2026 07:28:00 GMT"
     assert client._extract_retry_after(httpx.Headers({"retry-after": http_date})) == 120.0
     assert seen_headers == ["30", http_date]
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "secret_tok_123\r\n",
+        "secret_tok_123\rX-Evil: 1",
+        "secret_tok_123\nX-Evil: 1",
+        "\rsecret_tok_123",
+        "secret_tok_123\x00tail",
+        "secret_tok_123\x1ftail",
+        "secret_tok_123\x7ftail",
+        "secret_tok_123\ttail",
+        "secret_tok_123 tail",
+        "secret_tok_123é",
+        "secret_tok_123\u00a0tail",
+        "\r\n",
+        "\t",
+    ],
+)
+def test_validate_bearer_token_and_xclient_reject_disallowed_characters(
+    bad_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert is_valid_bearer_token(bad_token) is False
+
+    with pytest.raises(XCredentialsError) as exc_info:
+        validate_bearer_token(bad_token)
+    assert exc_info.value.code == "invalid_credentials"
+    assert "secret_tok_123" not in str(exc_info.value)
+    assert "X-Evil" not in str(exc_info.value)
+
+    # Direct XClient.__init__ rejects before constructing headers
+    with pytest.raises(XCredentialsError) as client_exc:
+        XClient(bearer_token=bad_token, allow_env_fallback=False)
+    assert client_exc.value.code == "invalid_credentials"
+    assert "secret_tok_123" not in str(client_exc.value)
+
+    # Env fallback XClient.__init__ also rejects malformed tokens (POSIX env cannot store NUL)
+    if "\x00" not in bad_token:
+        monkeypatch.setenv("X_BEARER_TOKEN", bad_token)
+        with pytest.raises(XCredentialsError) as env_exc:
+            XClient(bearer_token=None, allow_env_fallback=True)
+        assert env_exc.value.code == "invalid_credentials"
+        assert "secret_tok_123" not in str(env_exc.value)
+
+
+def test_xclient_rejects_control_chars_in_user_agent() -> None:
+    with pytest.raises(XValidationError, match="User-Agent") as exc_info:
+        XClient(bearer_token="valid_token_1234", user_agent="agent\r\nX-Injected: evil")
+    assert "X-Injected" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_summary", "expected_calls"),
+    [
+        (
+            lambda req: httpx.LocalProtocolError(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "protocol error (LocalProtocolError)",
+            1,
+        ),
+        (
+            lambda req: httpx.ProtocolError(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "protocol error (ProtocolError)",
+            3,
+        ),
+        (
+            lambda req: httpx.RemoteProtocolError(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "protocol error (RemoteProtocolError)",
+            3,
+        ),
+        (
+            lambda req: httpx.ConnectError(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "connection error (ConnectError)",
+            3,
+        ),
+        (
+            lambda req: httpx.ReadTimeout(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "timeout (ReadTimeout)",
+            3,
+        ),
+        (
+            lambda req: httpx.RequestError(
+                "Illegal header value b'Bearer secret_tok_123\\r\\n'", request=req
+            ),
+            "request error (RequestError)",
+            1,
+        ),
+    ],
+)
+async def test_transport_and_request_errors_never_leak_raw_exception_text(
+    exc_factory: Any,
+    expected_summary: str,
+    expected_calls: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise exc_factory(request)
+
+    caplog.set_level(logging.DEBUG, logger="x_search.client")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = XClient(
+            bearer_token="valid_tok_for_test",
+            http_client=http_client,
+            max_retries=2,
+            backoff_base=0.0001,
+        )
+        with pytest.raises(XAPIError) as exc_info:
+            await client.search_recent(query="python")
+
+    assert calls == expected_calls
+    err_msg = str(exc_info.value)
+    assert expected_summary in err_msg
+    assert exc_info.value.__cause__ is None
+    assert "secret_tok_123" not in err_msg
+    assert "Illegal header value" not in err_msg
+    assert "Bearer secret" not in err_msg
+    assert "secret_tok_123" not in caplog.text
+    assert "Illegal header value" not in caplog.text
+    assert "Bearer secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_error_response_sanitizes_bearer_controls_and_truncates() -> None:
+    huge_body = (
+        "Upstream failed: Authorization b'Bearer echoed_secret_999\r\nmore'\x00 " + "x" * 1000
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text=huge_body)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = XClient(
+            bearer_token="my_real_secret_token_42",
+            http_client=http_client,
+            max_retries=0,
+        )
+        with pytest.raises(XAPIError) as exc_info:
+            await client.search_recent(query="python")
+
+    msg = str(exc_info.value)
+    assert "echoed_secret_999" not in msg
+    assert "\r" not in msg
+    assert "\n" not in msg
+    assert "\x00" not in msg
+    assert len(msg) <= 540
+
+
+@pytest.mark.asyncio
+async def test_internal_http_client_disables_redirects() -> None:
+    async with XClient(bearer_token="valid_tok_12345") as client:
+        http_client = await client._get_http_client()
+        assert http_client.follow_redirects is False

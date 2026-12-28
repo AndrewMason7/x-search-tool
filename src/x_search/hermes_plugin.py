@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from x_search import desktop_api, hermes_schemas, hermes_tools, logging_state
+from x_search.client import is_valid_bearer_token
 
 _TOOL_REGISTRY: tuple[tuple[dict[str, Any], Callable[..., str]], ...] = (
     (hermes_schemas.SEARCH_RECENT_POSTS, hermes_tools.search_recent_posts),
@@ -54,14 +55,18 @@ def _on_unload() -> None:
 def _format_slash_status() -> str:
     configured = hermes_tools.has_credentials()
     token = hermes_tools.resolve_bearer_token() if configured else ""
-    masked = (
-        f"{token[:4]}...{token[-4:]}"
-        if len(token) > 8
-        else ("configured" if configured else "not configured")
-    )
+    if not configured:
+        state_label = "missing credentials"
+        masked = "not configured"
+    elif not is_valid_bearer_token(token):
+        state_label = "invalid credentials"
+        masked = "invalid (contains disallowed characters)"
+    else:
+        state_label = "ready"
+        masked = f"{token[:4]}...{token[-4:]}" if len(token) > 8 else "configured"
     log_cfg = logging_state.get_logging_config()
     return (
-        f"x-search status: {'ready' if configured else 'missing credentials'}\n"
+        f"x-search status: {state_label}\n"
         f"  token: {masked}\n"
         f"  log_level: {log_cfg['log_level']} (log_requests={log_cfg['log_requests']})"
     )
