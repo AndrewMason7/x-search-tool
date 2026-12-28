@@ -1,13 +1,23 @@
-import { haptic } from '@hermes/plugin-sdk'
+import { gatewayActivationEpoch, haptic, host, useValue } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   MAX_ACCUMULATED_POSTS,
   MAX_RECENT_QUERIES,
-  STORAGE_RECENT_KEY,
 } from '../config.js'
 import { isDirectPostLookup, resolveDateRange } from '../formatters.js'
+import {
+  buildScopeKey,
+  discardLegacyRecentQueries,
+  readScopedRecentQueries,
+  recentQueriesStorageKey,
+} from '../pane-state.js'
 
 export function useXSearch(ctx, { onQueryComplete } = {}) {
+  const connectionId = useValue(host.state.connectionId)
+  const profile = useValue(host.state.profile)
+  const scopeKey = buildScopeKey(connectionId, profile)
+  const recentStorageKey = recentQueriesStorageKey(connectionId, profile)
+
   const [searchScope, setSearchScope] = useState('recent')
   const [query, setQuery] = useState('')
   const [sortOrder, setSortOrder] = useState('recency')
@@ -26,15 +36,20 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
   const [result, setResult] = useState(null)
   const [resultKind, setResultKind] = useState(null)
   const [errorMsg, setErrorMsg] = useState(null)
-  const [recentQueries, setRecentQueries] = useState(() => {
-    const saved = ctx.storage.get(STORAGE_RECENT_KEY, [])
-    return Array.isArray(saved) ? saved : []
-  })
+  const [renderedScopeKey, setRenderedScopeKey] = useState(scopeKey)
+  const [recentQueries, setRecentQueries] = useState(() =>
+    readScopedRecentQueries(ctx, recentStorageKey),
+  )
 
   const isMountedRef = useRef(true)
   const searchSeqRef = useRef(0)
   const userChangedSortRef = useRef(false)
   const lastSearchRef = useRef(null)
+  const activeScopeRef = useRef(scopeKey)
+  const recentStorageKeyRef = useRef(recentStorageKey)
+  const lastAppliedScopeRef = useRef(scopeKey)
+  activeScopeRef.current = scopeKey
+  recentStorageKeyRef.current = recentStorageKey
 
   useEffect(() => {
     isMountedRef.current = true
@@ -42,6 +57,33 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
       isMountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    discardLegacyRecentQueries(ctx)
+    if (lastAppliedScopeRef.current === scopeKey) return
+    lastAppliedScopeRef.current = scopeKey
+    searchSeqRef.current += 1
+    lastSearchRef.current = null
+    userChangedSortRef.current = false
+    setRenderedScopeKey(scopeKey)
+    setSearchScope('recent')
+    setQuery('')
+    setSortOrder('recency')
+    setShowFilters(false)
+    setDatePreset('any')
+    setCustomStart('')
+    setCustomEnd('')
+    setCountsScope('recent')
+    setGranularity('day')
+    setCountsDatePreset('any')
+    setCountsCustomStart('')
+    setCountsCustomEnd('')
+    setLoading(false)
+    setResult(null)
+    setResultKind(null)
+    setErrorMsg(null)
+    setRecentQueries(readScopedRecentQueries(ctx, recentStorageKey))
+  }, [ctx, scopeKey, recentStorageKey])
 
   const syncDefaultSort = useCallback((defaultSort, { resetSortOverride = false } = {}) => {
     if (resetSortOverride) {
@@ -58,17 +100,19 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
   }, [])
 
   const recordRecentQuery = useCallback(
-    (q) => {
+    (q, targetStorageKey = recentStorageKeyRef.current) => {
       const trimmed = q.trim()
       if (!trimmed) return
-      setRecentQueries((prev) => {
-        const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(
-          0,
-          MAX_RECENT_QUERIES,
-        )
-        ctx.storage.set(STORAGE_RECENT_KEY, next)
-        return next
-      })
+      if (recentStorageKeyRef.current !== targetStorageKey) return
+      const base = readScopedRecentQueries(ctx, targetStorageKey)
+      const next = [trimmed, ...base.filter((item) => item !== trimmed)].slice(
+        0,
+        MAX_RECENT_QUERIES,
+      )
+      if (ctx && ctx.storage && typeof ctx.storage.set === 'function') {
+        ctx.storage.set(targetStorageKey, next)
+      }
+      setRecentQueries(next)
     },
     [ctx],
   )
@@ -76,7 +120,9 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
   const clearRecentQueries = useCallback(() => {
     haptic('tap')
     setRecentQueries([])
-    ctx.storage.remove(STORAGE_RECENT_KEY)
+    if (ctx && ctx.storage && typeof ctx.storage.remove === 'function') {
+      ctx.storage.remove(recentStorageKeyRef.current)
+    }
   }, [ctx])
 
   const resetResults = useCallback(() => {
@@ -119,7 +165,16 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
           ? resolveDateRange(countsDatePreset, countsCustomStart, countsCustomEnd)
           : resolveDateRange(datePreset, customStart, customEnd)
 
+      const startEpoch = gatewayActivationEpoch()
+      const startScope = activeScopeRef.current
+      const startStorageKey = recentStorageKeyRef.current
       const seq = ++searchSeqRef.current
+      const isStale = () =>
+        !isMountedRef.current ||
+        seq !== searchSeqRef.current ||
+        activeScopeRef.current !== startScope ||
+        gatewayActivationEpoch() !== startEpoch
+
       if (!append) {
         lastSearchRef.current = {
           kind: resolvedKind,
@@ -131,7 +186,7 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
           endTime: dates.endTime,
         }
         if (resolvedKind === 'search') {
-          recordRecentQuery(activeQuery)
+          recordRecentQuery(activeQuery, startStorageKey)
         }
       }
 
@@ -170,7 +225,7 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
           })
         }
 
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+        if (isStale()) return
 
         if (!data || data.ok === false) {
           const hint = data && data.hint ? ` ${data.hint}` : ''
@@ -208,10 +263,10 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
         }
         if (onQueryComplete) void onQueryComplete()
       } catch (err) {
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+        if (isStale()) return
         setErrorMsg(err instanceof Error ? err.message : String(err))
       } finally {
-        if (isMountedRef.current && seq === searchSeqRef.current) {
+        if (!isStale()) {
           setLoading(false)
         }
       }
@@ -234,38 +289,43 @@ export function useXSearch(ctx, { onQueryComplete } = {}) {
     ],
   )
 
+  const scopeTransitioning = renderedScopeKey !== scopeKey
+
   return {
-    searchScope,
+    scopeKey,
+    searchScope: scopeTransitioning ? 'recent' : searchScope,
     setSearchScope,
-    query,
+    query: scopeTransitioning ? '' : query,
     setQuery,
-    sortOrder,
+    sortOrder: scopeTransitioning ? 'recency' : sortOrder,
     updateSortOrder,
     syncDefaultSort,
-    showFilters,
+    showFilters: scopeTransitioning ? false : showFilters,
     setShowFilters,
-    datePreset,
+    datePreset: scopeTransitioning ? 'any' : datePreset,
     setDatePreset,
-    customStart,
+    customStart: scopeTransitioning ? '' : customStart,
     setCustomStart,
-    customEnd,
+    customEnd: scopeTransitioning ? '' : customEnd,
     setCustomEnd,
-    countsScope,
+    countsScope: scopeTransitioning ? 'recent' : countsScope,
     setCountsScope,
-    granularity,
+    granularity: scopeTransitioning ? 'day' : granularity,
     setGranularity,
-    countsDatePreset,
+    countsDatePreset: scopeTransitioning ? 'any' : countsDatePreset,
     setCountsDatePreset,
-    countsCustomStart,
+    countsCustomStart: scopeTransitioning ? '' : countsCustomStart,
     setCountsCustomStart,
-    countsCustomEnd,
+    countsCustomEnd: scopeTransitioning ? '' : countsCustomEnd,
     setCountsCustomEnd,
-    loading,
-    result,
-    resultKind,
-    errorMsg,
+    loading: scopeTransitioning ? false : loading,
+    result: scopeTransitioning ? null : result,
+    resultKind: scopeTransitioning ? null : resultKind,
+    errorMsg: scopeTransitioning ? null : errorMsg,
     setErrorMsg,
-    recentQueries,
+    recentQueries: scopeTransitioning
+      ? readScopedRecentQueries(ctx, recentStorageKey)
+      : recentQueries,
     clearRecentQueries,
     resetResults,
     executeQuery,

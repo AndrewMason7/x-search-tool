@@ -1224,3 +1224,295 @@ async def test_save_credentials_fails_closed_when_persistence_unavailable(
     assert res_rejected["code"] == "persistence_unavailable"
     assert "read-only" in res_rejected["error"]
     assert "X_BEARER_TOKEN" not in os.environ
+
+
+def test_desktop_recent_queries_isolated_across_profiles_and_connections_a_b_a(
+    tmp_path: Path,
+) -> None:
+    """Execute the built desktop/plugin.js runtime for A -> B -> A profile and connection switches.
+
+    Verifies:
+    - Legacy shared `recentQueries` storage key is discarded on register/mount and never read.
+    - Recent searches are isolated by (connectionId, profile).
+    - Switching scopes clears query/results/filters/errors and drops stale in-flight responses.
+    - Roundtrip A -> B -> remote(A) -> A restores only A's searches and clearing A leaves B intact.
+    """
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node is not installed")
+
+    bundle_src = (REPO_ROOT / "desktop" / "plugin.js").read_text(encoding="utf-8")
+    assert "STORAGE_RECENT_KEY" in bundle_src
+    assert "discardLegacyRecentQueries" in bundle_src
+    assert "recentQueriesStorageKey" in bundle_src
+
+    # Strip external ESM imports from the built bundle and evaluate with a minimal deterministic
+    # React + @hermes/plugin-sdk harness so we exercise the exact shipped desktop/plugin.js code.
+    bundle_body = re.sub(
+        r"^import\s*\{[\s\S]*?\}\s*from\s*['\"][^'\"]+['\"]\s*;?\s*$",
+        "",
+        bundle_src,
+        flags=re.MULTILINE,
+    )
+    bundle_body = re.sub(r"\bexport\s+default\b", "const pluginDefault =", bundle_body)
+
+    harness_js = tmp_path / "verify_a_b_a.mjs"
+    harness_js.write_text(
+        """
+import assert from 'node:assert/strict'
+
+function createAtom(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    get: () => value,
+    set: (next) => {
+      value = next
+      for (const fn of listeners) fn(value)
+    },
+    listen: (fn) => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
+  }
+}
+
+let activationEpoch = 1
+const gatewayActivationEpoch = () => activationEpoch
+const $connectionId = createAtom('local')
+const $profile = createAtom('alpha')
+const $gatewayProfile = createAtom('alpha')
+
+const host = {
+  state: {
+    connectionId: $connectionId,
+    profile: $profile,
+    gatewayProfile: $gatewayProfile,
+  },
+  notify: () => {},
+  notifyError: () => {},
+  navigate: () => {},
+  composer: { insertText: async () => false, focus: () => {} },
+  newChat: () => {},
+}
+
+const atom = createAtom
+const useValue = (a) => a.get()
+const haptic = () => {}
+const compactNumber = (n) => String(n)
+const errorPageText = () => ''
+const fmtDateTime = { format: (d) => d.toISOString() }
+const isSubmitEnter = () => true
+const pluginSettingsHref = (id) => `/settings/${id}`
+const relativeTime = () => 'now'
+const useQuery = () => ({ data: null, error: null })
+const useQueryClient = () => ({ invalidateQueries: async () => {}, setQueryData: () => {} })
+const noop = () => null
+const Badge = noop, Button = noop, Codicon = noop, CopyButton = noop, EmptyState = noop
+const ErrorState = noop, Input = noop, ListRow = noop, LogView = noop, Popover = noop
+const PopoverContent = noop, PopoverTrigger = noop, ScrollArea = noop, SearchField = noop
+const SegmentedControl = noop, Separator = noop, Skeleton = noop, StatusDot = noop
+const Tip = noop, ToggleRow = noop
+const KEYBINDS_AREA = 'keybinds', PALETTE_AREA = 'palette', PANES_AREA = 'panes'
+const STATUSBAR_AREAS = { right: 'status.right' }, TITLEBAR_AREAS = { right: 'title.right' }
+const jsx = (type, props, key) => ({ type, props, key })
+const jsxs = jsx
+
+// Minimal deterministic React hook runtime for mounted hook verification
+let hookIdx = 0
+const hooks = []
+const pendingEffects = []
+
+function useState(init) {
+  const idx = hookIdx++
+  if (!(idx in hooks)) {
+    hooks[idx] = typeof init === 'function' ? init() : init
+  }
+  const setState = (val) => {
+    hooks[idx] = typeof val === 'function' ? val(hooks[idx]) : val
+  }
+  return [hooks[idx], setState]
+}
+function useRef(init) {
+  const idx = hookIdx++
+  if (!(idx in hooks)) hooks[idx] = { current: init }
+  return hooks[idx]
+}
+function useCallback(fn) { return fn }
+function useMemo(fn) { return fn() }
+function useEffect(fn, deps) {
+  const idx = hookIdx++
+  const prev = hooks[idx]
+  const changed = !prev || !deps || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+  if (changed) {
+    hooks[idx] = { deps }
+    pendingEffects.push(fn)
+  }
+}
+
+"""
+        + bundle_body
+        + """
+
+// 1. Pre-populate legacy shared storage key and verify register() discards it
+const backing = new Map([['recentQueries', ['legacy-leaked-query']]])
+const storage = {
+  get: (k, def) => (backing.has(k) ? backing.get(k) : def),
+  set: (k, v) => { backing.set(k, v) },
+  remove: (k) => { backing.delete(k) },
+}
+
+let deferredResolve = null
+const restCalls = []
+const ctx = {
+  storage,
+  registerMany: () => {},
+  registerSettingsPage: () => {},
+  onDispose: () => {},
+  onEvent: () => () => {},
+  os: { openExternal: async () => true, writeClipboard: async () => {} },
+  rest: async (path, opts) => {
+    restCalls.push({ path, body: opts?.body, conn: $connectionId.get(), profile: $profile.get() })
+    if (opts?.body?.query === 'alpha-inflight') {
+      return await new Promise((resolve) => { deferredResolve = resolve })
+    }
+    return {
+      ok: true,
+      scope: 'recent',
+      posts: [{ id: `post-${opts?.body?.query}`, text: `Result for ${opts?.body?.query}` }],
+      result_count: 1,
+      next_token: null,
+    }
+  },
+}
+
+pluginDefault.register(ctx)
+assert.equal(backing.has('recentQueries'), false, 'register() must discard legacy shared key')
+
+function renderHook() {
+  hookIdx = 0
+  let api = useXSearch(ctx)
+  while (pendingEffects.length > 0) {
+    const eff = pendingEffects.shift()
+    eff()
+    hookIdx = 0
+    api = useXSearch(ctx)
+  }
+  return api
+}
+
+function switchScope(conn, prof) {
+  $connectionId.set(conn)
+  $profile.set(prof)
+  activationEpoch += 1
+  return renderHook()
+}
+
+// 2. Profile A (local::alpha): no legacy history, run distinct search A
+let state = renderHook()
+assert.deepEqual(state.recentQueries, [])
+state.setQuery('alpha-search-1')
+state.setSearchScope('full_archive')
+state.setShowFilters(true)
+state = renderHook()
+await state.executeQuery({ kind: 'search' })
+state = renderHook()
+assert.deepEqual(state.recentQueries, ['alpha-search-1'])
+assert.equal(state.result.posts[0].id, 'post-alpha-search-1')
+assert.equal(backing.has('recentQueries'), false, 'legacy shared key must never be rewritten')
+assert.deepEqual(backing.get('recentQueries:local::alpha'), ['alpha-search-1'])
+
+// Start a slow in-flight search on Profile A, then switch to Profile B before it resolves
+const inflightPromise = state.executeQuery({ kind: 'search', overrideQuery: 'alpha-inflight' })
+state = renderHook()
+assert.equal(state.loading, true)
+
+// 3. Switch A -> B (local::beta): pane clears immediately & A's history is invisible
+state = switchScope('local', 'beta')
+assert.equal(state.query, '')
+assert.equal(state.result, null)
+assert.equal(state.resultKind, null)
+assert.equal(state.errorMsg, null)
+assert.equal(state.loading, false)
+assert.equal(state.searchScope, 'recent')
+assert.equal(state.showFilters, false)
+assert.deepEqual(state.recentQueries, [])
+
+// Late resolution from Profile A must NOT pollute Profile B's pane
+deferredResolve({
+  ok: true,
+  scope: 'recent',
+  posts: [{ id: 'post-alpha-inflight', text: 'Stale A result' }],
+  result_count: 1,
+})
+await inflightPromise
+state = renderHook()
+assert.equal(state.result, null, 'stale Profile A response must be ignored on Profile B')
+assert.deepEqual(state.recentQueries, [])
+
+// Run distinct search on Profile B
+await state.executeQuery({ kind: 'search', overrideQuery: 'beta-search-1' })
+state = renderHook()
+assert.deepEqual(state.recentQueries, ['beta-search-1'])
+assert.equal(state.result.posts[0].id, 'post-beta-search-1')
+assert.deepEqual(backing.get('recentQueries:local::beta'), ['beta-search-1'])
+
+// 4. Switch to SAME profile name ('alpha') on a DIFFERENT connection ('homelab')
+state = switchScope('homelab', 'alpha')
+assert.equal(state.query, '')
+assert.equal(state.result, null)
+assert.deepEqual(state.recentQueries, [], 'same profile name on another connection must be isolated')
+await state.executeQuery({ kind: 'search', overrideQuery: 'homelab-alpha-1' })
+state = renderHook()
+assert.deepEqual(state.recentQueries, ['homelab-alpha-1'])
+assert.deepEqual(backing.get('recentQueries:homelab::alpha'), ['homelab-alpha-1'])
+
+// 5. Switch back B/homelab -> A (local::alpha): pane clears and ONLY A's history returns
+state = switchScope('local', 'alpha')
+assert.equal(state.query, '')
+assert.equal(state.result, null)
+assert.equal(state.errorMsg, null)
+assert.deepEqual(state.recentQueries, ['alpha-inflight', 'alpha-search-1'])
+
+// 6. Clearing A's recent queries must not affect B or homelab::alpha
+state.clearRecentQueries()
+state = renderHook()
+assert.deepEqual(state.recentQueries, [])
+assert.equal(backing.has('recentQueries:local::alpha'), false)
+assert.deepEqual(backing.get('recentQueries:local::beta'), ['beta-search-1'])
+assert.deepEqual(backing.get('recentQueries:homelab::alpha'), ['homelab-alpha-1'])
+
+// 7. Transition-frame isolation: switch to non-empty beta, then switch to gamma and search
+// BEFORE useEffect flushes — gamma must NEVER inherit beta's React state
+state = switchScope('local', 'beta')
+assert.deepEqual(state.recentQueries, ['beta-search-1'])
+$connectionId.set('local')
+$profile.set('gamma')
+activationEpoch += 1
+hookIdx = 0
+const preEffectState = useXSearch(ctx) // intentionally before flushing pendingEffects
+assert.deepEqual(preEffectState.recentQueries, [])
+await preEffectState.executeQuery({ kind: 'search', overrideQuery: 'gamma-early' })
+assert.deepEqual(backing.get('recentQueries:local::gamma'), ['gamma-early'])
+assert.equal(backing.has('recentQueries'), false)
+state = renderHook()
+assert.deepEqual(state.recentQueries, ['gamma-early'])
+
+// 8. Delimiter collision safety: ('a:b', 'c') !== ('a', 'b:c')
+assert.notEqual(recentQueriesStorageKey('a:b', 'c'), recentQueriesStorageKey('a', 'b:c'))
+
+console.log('A_B_A_DESKTOP_ISOLATION_OK')
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [node_bin, str(harness_js)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "A_B_A_DESKTOP_ISOLATION_OK" in proc.stdout

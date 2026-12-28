@@ -256,6 +256,44 @@ function countActiveOperators(currentQuery) {
 const $activeTab = atom('search')
 const $paneOpen = atom(false)
 
+function buildScopeKey(connectionId, profile) {
+  const conn =
+    typeof connectionId === 'string' && connectionId.trim()
+      ? connectionId.trim()
+      : 'local'
+  const prof =
+    typeof profile === 'string' && profile.trim() ? profile.trim() : 'default'
+  return `${encodeURIComponent(conn)}::${encodeURIComponent(prof)}`
+}
+
+function recentQueriesStorageKey(connectionId, profile) {
+  return `${STORAGE_RECENT_KEY}:${buildScopeKey(connectionId, profile)}`
+}
+
+function discardLegacyRecentQueries(ctx) {
+  if (ctx && ctx.storage && typeof ctx.storage.remove === 'function') {
+    ctx.storage.remove(STORAGE_RECENT_KEY)
+  }
+}
+
+function readScopedRecentQueries(ctx, storageKey) {
+  if (!ctx || !ctx.storage || typeof ctx.storage.get !== 'function') {
+    return []
+  }
+  const saved = ctx.storage.get(storageKey, [])
+  if (!Array.isArray(saved)) return []
+  const cleaned = []
+  for (const item of saved) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed && !cleaned.includes(trimmed)) {
+      cleaned.push(trimmed)
+      if (cleaned.length >= MAX_RECENT_QUERIES) break
+    }
+  }
+  return cleaned
+}
+
 let activePaneCloser = null
 let disposingPlugin = false
 
@@ -529,6 +567,11 @@ function useXStatus(ctx, { onDefaultSort } = {}) {
 
 // ── hooks/use-x-search.js ───────────────────────────────────────────
 function useXSearch(ctx, { onQueryComplete } = {}) {
+  const connectionId = useValue(host.state.connectionId)
+  const profile = useValue(host.state.profile)
+  const scopeKey = buildScopeKey(connectionId, profile)
+  const recentStorageKey = recentQueriesStorageKey(connectionId, profile)
+
   const [searchScope, setSearchScope] = useState('recent')
   const [query, setQuery] = useState('')
   const [sortOrder, setSortOrder] = useState('recency')
@@ -547,15 +590,20 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
   const [result, setResult] = useState(null)
   const [resultKind, setResultKind] = useState(null)
   const [errorMsg, setErrorMsg] = useState(null)
-  const [recentQueries, setRecentQueries] = useState(() => {
-    const saved = ctx.storage.get(STORAGE_RECENT_KEY, [])
-    return Array.isArray(saved) ? saved : []
-  })
+  const [renderedScopeKey, setRenderedScopeKey] = useState(scopeKey)
+  const [recentQueries, setRecentQueries] = useState(() =>
+    readScopedRecentQueries(ctx, recentStorageKey),
+  )
 
   const isMountedRef = useRef(true)
   const searchSeqRef = useRef(0)
   const userChangedSortRef = useRef(false)
   const lastSearchRef = useRef(null)
+  const activeScopeRef = useRef(scopeKey)
+  const recentStorageKeyRef = useRef(recentStorageKey)
+  const lastAppliedScopeRef = useRef(scopeKey)
+  activeScopeRef.current = scopeKey
+  recentStorageKeyRef.current = recentStorageKey
 
   useEffect(() => {
     isMountedRef.current = true
@@ -563,6 +611,33 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
       isMountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    discardLegacyRecentQueries(ctx)
+    if (lastAppliedScopeRef.current === scopeKey) return
+    lastAppliedScopeRef.current = scopeKey
+    searchSeqRef.current += 1
+    lastSearchRef.current = null
+    userChangedSortRef.current = false
+    setRenderedScopeKey(scopeKey)
+    setSearchScope('recent')
+    setQuery('')
+    setSortOrder('recency')
+    setShowFilters(false)
+    setDatePreset('any')
+    setCustomStart('')
+    setCustomEnd('')
+    setCountsScope('recent')
+    setGranularity('day')
+    setCountsDatePreset('any')
+    setCountsCustomStart('')
+    setCountsCustomEnd('')
+    setLoading(false)
+    setResult(null)
+    setResultKind(null)
+    setErrorMsg(null)
+    setRecentQueries(readScopedRecentQueries(ctx, recentStorageKey))
+  }, [ctx, scopeKey, recentStorageKey])
 
   const syncDefaultSort = useCallback((defaultSort, { resetSortOverride = false } = {}) => {
     if (resetSortOverride) {
@@ -579,17 +654,19 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
   }, [])
 
   const recordRecentQuery = useCallback(
-    (q) => {
+    (q, targetStorageKey = recentStorageKeyRef.current) => {
       const trimmed = q.trim()
       if (!trimmed) return
-      setRecentQueries((prev) => {
-        const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(
-          0,
-          MAX_RECENT_QUERIES,
-        )
-        ctx.storage.set(STORAGE_RECENT_KEY, next)
-        return next
-      })
+      if (recentStorageKeyRef.current !== targetStorageKey) return
+      const base = readScopedRecentQueries(ctx, targetStorageKey)
+      const next = [trimmed, ...base.filter((item) => item !== trimmed)].slice(
+        0,
+        MAX_RECENT_QUERIES,
+      )
+      if (ctx && ctx.storage && typeof ctx.storage.set === 'function') {
+        ctx.storage.set(targetStorageKey, next)
+      }
+      setRecentQueries(next)
     },
     [ctx],
   )
@@ -597,7 +674,9 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
   const clearRecentQueries = useCallback(() => {
     haptic('tap')
     setRecentQueries([])
-    ctx.storage.remove(STORAGE_RECENT_KEY)
+    if (ctx && ctx.storage && typeof ctx.storage.remove === 'function') {
+      ctx.storage.remove(recentStorageKeyRef.current)
+    }
   }, [ctx])
 
   const resetResults = useCallback(() => {
@@ -640,7 +719,16 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
           ? resolveDateRange(countsDatePreset, countsCustomStart, countsCustomEnd)
           : resolveDateRange(datePreset, customStart, customEnd)
 
+      const startEpoch = gatewayActivationEpoch()
+      const startScope = activeScopeRef.current
+      const startStorageKey = recentStorageKeyRef.current
       const seq = ++searchSeqRef.current
+      const isStale = () =>
+        !isMountedRef.current ||
+        seq !== searchSeqRef.current ||
+        activeScopeRef.current !== startScope ||
+        gatewayActivationEpoch() !== startEpoch
+
       if (!append) {
         lastSearchRef.current = {
           kind: resolvedKind,
@@ -652,7 +740,7 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
           endTime: dates.endTime,
         }
         if (resolvedKind === 'search') {
-          recordRecentQuery(activeQuery)
+          recordRecentQuery(activeQuery, startStorageKey)
         }
       }
 
@@ -691,7 +779,7 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
           })
         }
 
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+        if (isStale()) return
 
         if (!data || data.ok === false) {
           const hint = data && data.hint ? ` ${data.hint}` : ''
@@ -729,10 +817,10 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
         }
         if (onQueryComplete) void onQueryComplete()
       } catch (err) {
-        if (!isMountedRef.current || seq !== searchSeqRef.current) return
+        if (isStale()) return
         setErrorMsg(err instanceof Error ? err.message : String(err))
       } finally {
-        if (isMountedRef.current && seq === searchSeqRef.current) {
+        if (!isStale()) {
           setLoading(false)
         }
       }
@@ -755,38 +843,43 @@ function useXSearch(ctx, { onQueryComplete } = {}) {
     ],
   )
 
+  const scopeTransitioning = renderedScopeKey !== scopeKey
+
   return {
-    searchScope,
+    scopeKey,
+    searchScope: scopeTransitioning ? 'recent' : searchScope,
     setSearchScope,
-    query,
+    query: scopeTransitioning ? '' : query,
     setQuery,
-    sortOrder,
+    sortOrder: scopeTransitioning ? 'recency' : sortOrder,
     updateSortOrder,
     syncDefaultSort,
-    showFilters,
+    showFilters: scopeTransitioning ? false : showFilters,
     setShowFilters,
-    datePreset,
+    datePreset: scopeTransitioning ? 'any' : datePreset,
     setDatePreset,
-    customStart,
+    customStart: scopeTransitioning ? '' : customStart,
     setCustomStart,
-    customEnd,
+    customEnd: scopeTransitioning ? '' : customEnd,
     setCustomEnd,
-    countsScope,
+    countsScope: scopeTransitioning ? 'recent' : countsScope,
     setCountsScope,
-    granularity,
+    granularity: scopeTransitioning ? 'day' : granularity,
     setGranularity,
-    countsDatePreset,
+    countsDatePreset: scopeTransitioning ? 'any' : countsDatePreset,
     setCountsDatePreset,
-    countsCustomStart,
+    countsCustomStart: scopeTransitioning ? '' : countsCustomStart,
     setCountsCustomStart,
-    countsCustomEnd,
+    countsCustomEnd: scopeTransitioning ? '' : countsCustomEnd,
     setCountsCustomEnd,
-    loading,
-    result,
-    resultKind,
-    errorMsg,
+    loading: scopeTransitioning ? false : loading,
+    result: scopeTransitioning ? null : result,
+    resultKind: scopeTransitioning ? null : resultKind,
+    errorMsg: scopeTransitioning ? null : errorMsg,
     setErrorMsg,
-    recentQueries,
+    recentQueries: scopeTransitioning
+      ? readScopedRecentQueries(ctx, recentStorageKey)
+      : recentQueries,
     clearRecentQueries,
     resetResults,
     executeQuery,
@@ -1904,22 +1997,29 @@ function SettingsAndLogsTab({
   const [logFilter, setLogFilter] = useState('ALL')
   const [logEntries, setLogEntries] = useState([])
   const [loadingLogs, setLoadingLogs] = useState(false)
+  const isMountedRef = useRef(true)
+  const logsSeqRef = useRef(0)
 
   useEffect(() => {
-    if (status && status.settings) {
-      if (status.settings.default_sort_order) setDefaultSort(status.settings.default_sort_order)
-      if (status.settings.default_max_results) {
-        setDefaultMax(String(status.settings.default_max_results))
-      }
-      if (status.settings.log_level) setLogLevel(status.settings.log_level)
-      if (typeof status.settings.log_requests === 'boolean') {
-        setLogRequests(status.settings.log_requests)
-      }
-    }
+    isMountedRef.current = true
+    return () => { isMountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    const s = status && status.settings
+    if (!s) return
+    if (s.default_sort_order) setDefaultSort(s.default_sort_order)
+    if (s.default_max_results) setDefaultMax(String(s.default_max_results))
+    if (s.log_level) setLogLevel(s.log_level)
+    if (typeof s.log_requests === 'boolean') setLogRequests(s.log_requests)
   }, [status])
 
   const loadLogs = useCallback(
     async (filterLevel = logFilter) => {
+      const epoch = gatewayActivationEpoch()
+      const seq = ++logsSeqRef.current
+      const isStale = () =>
+        !isMountedRef.current || seq !== logsSeqRef.current || epoch !== gatewayActivationEpoch()
       setLoadingLogs(true)
       try {
         const qs =
@@ -1927,13 +2027,12 @@ function SettingsAndLogsTab({
             ? `?level=${encodeURIComponent(filterLevel)}&limit=150`
             : '?limit=150'
         const res = await ctx.rest(`/logs${qs}`)
-        if (res && res.ok && Array.isArray(res.entries)) {
-          setLogEntries(res.entries)
-        }
+        if (isStale()) return
+        if (res && res.ok && Array.isArray(res.entries)) setLogEntries(res.entries)
       } catch (err) {
-        host.notifyError(err, 'Failed to load activity logs')
+        if (!isStale()) host.notifyError(err, 'Failed to load activity logs')
       } finally {
-        setLoadingLogs(false)
+        if (!isStale()) setLoadingLogs(false)
       }
     },
     [ctx, logFilter],
@@ -1944,28 +2043,10 @@ function SettingsAndLogsTab({
   }, [loadLogs, logFilter])
 
   const persistPluginSettings = useCallback(async (values) => {
-    const targetProfile =
-      host.state &&
-      host.state.profile &&
-      typeof host.state.profile.get === 'function'
-        ? host.state.profile.get()
-        : null
-    const gatewayProfile =
-      host.state &&
-      host.state.gatewayProfile &&
-      typeof host.state.gatewayProfile.get === 'function'
-        ? host.state.gatewayProfile.get()
-        : null
-    const params = {
-      action: 'settings',
-      key: PLUGIN_ID,
-      values,
-    }
-    if (
-      targetProfile &&
-      targetProfile !== gatewayProfile &&
-      typeof host.requestProfile === 'function'
-    ) {
+    const targetProfile = host.state?.profile?.get?.() ?? null
+    const gatewayProfile = host.state?.gatewayProfile?.get?.() ?? null
+    const params = { action: 'settings', key: PLUGIN_ID, values }
+    if (targetProfile && targetProfile !== gatewayProfile && typeof host.requestProfile === 'function') {
       await host.requestProfile(targetProfile, 'plugins.manage', params)
       return
     }
@@ -2164,6 +2245,9 @@ function SettingsAndLogsTab({
 }
 
 function XSearchSettingsPage({ ctx }) {
+  const connectionId = useValue(host.state.connectionId)
+  const profile = useValue(host.state.profile)
+  const scopeKey = buildScopeKey(connectionId, profile)
   const xStatus = useXStatus(ctx)
 
   if (xStatus.statusError) {
@@ -2180,15 +2264,19 @@ function XSearchSettingsPage({ ctx }) {
     })
   }
 
-  return jsx(SettingsAndLogsTab, {
-    ctx,
-    status: xStatus.status,
-    onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
-    onOpenExternal: xStatus.openExternal,
-    onOpenGlobalSettings: null,
-    onRefreshLimits: () => void xStatus.refreshRateLimits(),
-    refreshingLimits: xStatus.refreshingLimits,
-  })
+  return jsx(
+    SettingsAndLogsTab,
+    {
+      ctx,
+      status: xStatus.status,
+      onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
+      onOpenExternal: xStatus.openExternal,
+      onOpenGlobalSettings: null,
+      onRefreshLimits: () => void xStatus.refreshRateLimits(),
+      refreshingLimits: xStatus.refreshingLimits,
+    },
+    scopeKey,
+  )
 }
 
 // ── views/sidebar-workspace.js ───────────────────────────────────────────
@@ -2333,14 +2421,18 @@ function XSearchWorkspace({ ctx }) {
               className: 'min-h-0 w-full flex-1',
               children: jsx('div', {
                 className: 'min-w-0 w-full pr-2',
-                children: jsx(CredentialsCard, {
-                  ctx,
-                  status: xStatus.status,
-                  compact: true,
-                  onSaved: () => xStatus.loadStatus(),
-                  onOpenExternal: xStatus.openExternal,
-                  onOpenGlobalSettings: xStatus.openAgentSettings,
-                }),
+                children: jsx(
+                  CredentialsCard,
+                  {
+                    ctx,
+                    status: xStatus.status,
+                    compact: true,
+                    onSaved: () => xStatus.loadStatus(),
+                    onOpenExternal: xStatus.openExternal,
+                    onOpenGlobalSettings: xStatus.openAgentSettings,
+                  },
+                  search.scopeKey,
+                ),
               }),
             })
           : activeTab === 'settings'
@@ -2348,16 +2440,20 @@ function XSearchWorkspace({ ctx }) {
                 className: 'min-h-0 w-full flex-1',
                 children: jsx('div', {
                   className: 'min-w-0 w-full pr-2',
-                  children: jsx(SettingsAndLogsTab, {
-                    ctx,
-                    status: xStatus.status,
-                    onReloadStatus: () =>
-                      xStatus.loadStatus({ resetSortOverride: true }),
-                    onOpenExternal: xStatus.openExternal,
-                    onOpenGlobalSettings: xStatus.openAgentSettings,
-                    onRefreshLimits: () => void xStatus.refreshRateLimits(),
-                    refreshingLimits: xStatus.refreshingLimits,
-                  }),
+                  children: jsx(
+                    SettingsAndLogsTab,
+                    {
+                      ctx,
+                      status: xStatus.status,
+                      onReloadStatus: () =>
+                        xStatus.loadStatus({ resetSortOverride: true }),
+                      onOpenExternal: xStatus.openExternal,
+                      onOpenGlobalSettings: xStatus.openAgentSettings,
+                      onRefreshLimits: () => void xStatus.refreshRateLimits(),
+                      refreshingLimits: xStatus.refreshingLimits,
+                    },
+                    search.scopeKey,
+                  ),
                 }),
               })
             : activeTab === 'counts'
@@ -2382,6 +2478,7 @@ export default {
   defaultEnabled: false,
   register(ctx) {
     resetDisposingState()
+    discardLegacyRecentQueries(ctx)
     const renderPane = () => jsx(XSearchWorkspace, { ctx })
 
     const contributions = [

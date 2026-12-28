@@ -8,10 +8,12 @@ import {
   Separator,
   ToggleRow,
   errorPageText,
+  gatewayActivationEpoch,
   haptic,
   host,
+  useValue,
 } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import {
   LOG_FILTER_OPTIONS,
@@ -21,6 +23,7 @@ import {
   SORT_OPTIONS,
 } from '../config.js'
 import { useXStatus } from '../hooks/use-x-status.js'
+import { buildScopeKey } from '../pane-state.js'
 import { CredentialsCard } from '../components/credentials-card.js'
 
 export function SettingsAndLogsTab({
@@ -53,22 +56,29 @@ export function SettingsAndLogsTab({
   const [logFilter, setLogFilter] = useState('ALL')
   const [logEntries, setLogEntries] = useState([])
   const [loadingLogs, setLoadingLogs] = useState(false)
+  const isMountedRef = useRef(true)
+  const logsSeqRef = useRef(0)
 
   useEffect(() => {
-    if (status && status.settings) {
-      if (status.settings.default_sort_order) setDefaultSort(status.settings.default_sort_order)
-      if (status.settings.default_max_results) {
-        setDefaultMax(String(status.settings.default_max_results))
-      }
-      if (status.settings.log_level) setLogLevel(status.settings.log_level)
-      if (typeof status.settings.log_requests === 'boolean') {
-        setLogRequests(status.settings.log_requests)
-      }
-    }
+    isMountedRef.current = true
+    return () => { isMountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    const s = status && status.settings
+    if (!s) return
+    if (s.default_sort_order) setDefaultSort(s.default_sort_order)
+    if (s.default_max_results) setDefaultMax(String(s.default_max_results))
+    if (s.log_level) setLogLevel(s.log_level)
+    if (typeof s.log_requests === 'boolean') setLogRequests(s.log_requests)
   }, [status])
 
   const loadLogs = useCallback(
     async (filterLevel = logFilter) => {
+      const epoch = gatewayActivationEpoch()
+      const seq = ++logsSeqRef.current
+      const isStale = () =>
+        !isMountedRef.current || seq !== logsSeqRef.current || epoch !== gatewayActivationEpoch()
       setLoadingLogs(true)
       try {
         const qs =
@@ -76,13 +86,12 @@ export function SettingsAndLogsTab({
             ? `?level=${encodeURIComponent(filterLevel)}&limit=150`
             : '?limit=150'
         const res = await ctx.rest(`/logs${qs}`)
-        if (res && res.ok && Array.isArray(res.entries)) {
-          setLogEntries(res.entries)
-        }
+        if (isStale()) return
+        if (res && res.ok && Array.isArray(res.entries)) setLogEntries(res.entries)
       } catch (err) {
-        host.notifyError(err, 'Failed to load activity logs')
+        if (!isStale()) host.notifyError(err, 'Failed to load activity logs')
       } finally {
-        setLoadingLogs(false)
+        if (!isStale()) setLoadingLogs(false)
       }
     },
     [ctx, logFilter],
@@ -93,28 +102,10 @@ export function SettingsAndLogsTab({
   }, [loadLogs, logFilter])
 
   const persistPluginSettings = useCallback(async (values) => {
-    const targetProfile =
-      host.state &&
-      host.state.profile &&
-      typeof host.state.profile.get === 'function'
-        ? host.state.profile.get()
-        : null
-    const gatewayProfile =
-      host.state &&
-      host.state.gatewayProfile &&
-      typeof host.state.gatewayProfile.get === 'function'
-        ? host.state.gatewayProfile.get()
-        : null
-    const params = {
-      action: 'settings',
-      key: PLUGIN_ID,
-      values,
-    }
-    if (
-      targetProfile &&
-      targetProfile !== gatewayProfile &&
-      typeof host.requestProfile === 'function'
-    ) {
+    const targetProfile = host.state?.profile?.get?.() ?? null
+    const gatewayProfile = host.state?.gatewayProfile?.get?.() ?? null
+    const params = { action: 'settings', key: PLUGIN_ID, values }
+    if (targetProfile && targetProfile !== gatewayProfile && typeof host.requestProfile === 'function') {
       await host.requestProfile(targetProfile, 'plugins.manage', params)
       return
     }
@@ -313,6 +304,9 @@ export function SettingsAndLogsTab({
 }
 
 export function XSearchSettingsPage({ ctx }) {
+  const connectionId = useValue(host.state.connectionId)
+  const profile = useValue(host.state.profile)
+  const scopeKey = buildScopeKey(connectionId, profile)
   const xStatus = useXStatus(ctx)
 
   if (xStatus.statusError) {
@@ -329,13 +323,17 @@ export function XSearchSettingsPage({ ctx }) {
     })
   }
 
-  return jsx(SettingsAndLogsTab, {
-    ctx,
-    status: xStatus.status,
-    onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
-    onOpenExternal: xStatus.openExternal,
-    onOpenGlobalSettings: null,
-    onRefreshLimits: () => void xStatus.refreshRateLimits(),
-    refreshingLimits: xStatus.refreshingLimits,
-  })
+  return jsx(
+    SettingsAndLogsTab,
+    {
+      ctx,
+      status: xStatus.status,
+      onReloadStatus: () => xStatus.loadStatus({ resetSortOverride: true }),
+      onOpenExternal: xStatus.openExternal,
+      onOpenGlobalSettings: null,
+      onRefreshLimits: () => void xStatus.refreshRateLimits(),
+      refreshingLimits: xStatus.refreshingLimits,
+    },
+    scopeKey,
+  )
 }

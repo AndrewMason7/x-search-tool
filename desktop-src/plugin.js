@@ -10,6 +10,7 @@ import { jsx } from 'react/jsx-runtime'
 import { PLUGIN_ID, STORAGE_PANE_OPEN_KEY } from './config.js'
 import { StatusBarChip } from './components/status-bar-chip.js'
 import {
+  discardLegacyRecentQueries,
   disposeSidebarPane,
   openSidebarPane,
   resetDisposingState,
@@ -25,6 +26,7 @@ export default {
   defaultEnabled: false,
   register(ctx) {
     resetDisposingState()
+    discardLegacyRecentQueries(ctx)
     const renderPane = () => jsx(XSearchWorkspace, { ctx })
 
     const contributions = [

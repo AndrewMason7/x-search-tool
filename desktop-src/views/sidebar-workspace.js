@@ -161,14 +161,18 @@ export function XSearchWorkspace({ ctx }) {
               className: 'min-h-0 w-full flex-1',
               children: jsx('div', {
                 className: 'min-w-0 w-full pr-2',
-                children: jsx(CredentialsCard, {
-                  ctx,
-                  status: xStatus.status,
-                  compact: true,
-                  onSaved: () => xStatus.loadStatus(),
-                  onOpenExternal: xStatus.openExternal,
-                  onOpenGlobalSettings: xStatus.openAgentSettings,
-                }),
+                children: jsx(
+                  CredentialsCard,
+                  {
+                    ctx,
+                    status: xStatus.status,
+                    compact: true,
+                    onSaved: () => xStatus.loadStatus(),
+                    onOpenExternal: xStatus.openExternal,
+                    onOpenGlobalSettings: xStatus.openAgentSettings,
+                  },
+                  search.scopeKey,
+                ),
               }),
             })
           : activeTab === 'settings'
@@ -176,16 +180,20 @@ export function XSearchWorkspace({ ctx }) {
                 className: 'min-h-0 w-full flex-1',
                 children: jsx('div', {
                   className: 'min-w-0 w-full pr-2',
-                  children: jsx(SettingsAndLogsTab, {
-                    ctx,
-                    status: xStatus.status,
-                    onReloadStatus: () =>
-                      xStatus.loadStatus({ resetSortOverride: true }),
-                    onOpenExternal: xStatus.openExternal,
-                    onOpenGlobalSettings: xStatus.openAgentSettings,
-                    onRefreshLimits: () => void xStatus.refreshRateLimits(),
-                    refreshingLimits: xStatus.refreshingLimits,
-                  }),
+                  children: jsx(
+                    SettingsAndLogsTab,
+                    {
+                      ctx,
+                      status: xStatus.status,
+                      onReloadStatus: () =>
+                        xStatus.loadStatus({ resetSortOverride: true }),
+                      onOpenExternal: xStatus.openExternal,
+                      onOpenGlobalSettings: xStatus.openAgentSettings,
+                      onRefreshLimits: () => void xStatus.refreshRateLimits(),
+                      refreshingLimits: xStatus.refreshingLimits,
+                    },
+                    search.scopeKey,
+                  ),
                 }),
               })
             : activeTab === 'counts'

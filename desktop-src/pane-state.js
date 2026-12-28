@@ -1,14 +1,54 @@
 import { Codicon, atom, host } from '@hermes/plugin-sdk'
 import { jsx } from 'react/jsx-runtime'
 import {
+  MAX_RECENT_QUERIES,
   PANE_ID,
   PLUGIN_ID,
   STORAGE_PANE_OPEN_KEY,
+  STORAGE_RECENT_KEY,
   WORKSPACE_PANE_ID,
 } from './config.js'
 
 export const $activeTab = atom('search')
 export const $paneOpen = atom(false)
+
+export function buildScopeKey(connectionId, profile) {
+  const conn =
+    typeof connectionId === 'string' && connectionId.trim()
+      ? connectionId.trim()
+      : 'local'
+  const prof =
+    typeof profile === 'string' && profile.trim() ? profile.trim() : 'default'
+  return `${encodeURIComponent(conn)}::${encodeURIComponent(prof)}`
+}
+
+export function recentQueriesStorageKey(connectionId, profile) {
+  return `${STORAGE_RECENT_KEY}:${buildScopeKey(connectionId, profile)}`
+}
+
+export function discardLegacyRecentQueries(ctx) {
+  if (ctx && ctx.storage && typeof ctx.storage.remove === 'function') {
+    ctx.storage.remove(STORAGE_RECENT_KEY)
+  }
+}
+
+export function readScopedRecentQueries(ctx, storageKey) {
+  if (!ctx || !ctx.storage || typeof ctx.storage.get !== 'function') {
+    return []
+  }
+  const saved = ctx.storage.get(storageKey, [])
+  if (!Array.isArray(saved)) return []
+  const cleaned = []
+  for (const item of saved) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed && !cleaned.includes(trimmed)) {
+      cleaned.push(trimmed)
+      if (cleaned.length >= MAX_RECENT_QUERIES) break
+    }
+  }
+  return cleaned
+}
 
 let activePaneCloser = null
 let disposingPlugin = false
